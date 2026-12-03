@@ -9,6 +9,7 @@ mod access;
 mod auth;
 mod automations;
 mod boards;
+mod bms;
 mod changes;
 mod config;
 mod db;
@@ -284,6 +285,10 @@ async fn main() {
         .route("/api/logout-all", post(auth::logout_all))
         .route("/api/me", get(auth::me))
         .route("/api/inverter", get(inverter::get).post(inverter::set))
+        .route("/api/bms", get(bms::get))
+        .route("/api/bms/board", get(bms::board))
+        .route("/api/bms/calibration", axum::routing::post(bms::set))
+        .route("/api/bms/cells_chart", get(bms::cells_chart))
         .route("/api/display", get(displays::api))
         .route("/api/display/chart", get(displays::chart))
         .route("/api/displays", get(displays::list).post(displays::add))

@@ -164,3 +164,20 @@ server; the web page and native clients only render what it describes.
   inverter reports the new value (up to ≈18 s per command): `{ok: true,
   state}` or `{ok: false, error}`; 409 while another change is running.
   Every change goes to Telegram like any dashboard change.
+
+## Battery API (`/api/bms*`)
+
+- `GET /api/bms` — from the latest pushed values (no board traffic, poll
+  freely): `age`, `cells` `[{n, v, dev_mv, r_mohm, max, min}]`, `cell_avg`,
+  `cell_delta_mv`, `cell_min_n`, `cell_max_n`, `soc`, `v`, `a`, `w`, `cap_ah`,
+  `fcc_ah`, `cycles`, `balancing`, `bal_a`, `charge_on`, `discharge_on`, `t1`,
+  `t2`, `t_mos` (null = unknown; older than 5 min counts as unknown).
+- `GET /api/bms/board` — read from the board (slow, every 30 s at most): `ok`,
+  `errors` ("" = none), `runtime`, `calibration` `[{id, label, unit, min, max,
+  step, write, value}]`, `cell_peak_24h`, `inverter_cv_per_cell`,
+  `s100_unreachable` (the SOC 100 % threshold is above the day's highest cell).
+- `POST /api/bms/calibration {"id": "cap"|"s100"|"s0"|"soc", "value": "…"}` or
+  `{"id": "reread"}` — range-checked, written through the board, answers
+  `{ok, board}` with the board state read ≈3 s later.
+- `GET /api/bms/cells_chart?hours=24&points=240` — `{from, to, step, cells:
+  [[V…] per cell]}` in equal buckets, null where empty.

@@ -232,8 +232,8 @@ fn window(period: &str, t: i64, tz: &crate::tz::Tz) -> Option<(i64, i64)> {
     })
 }
 
-/// Points into `n` equal buckets over [from, to): mean per bucket, None where empty.
-fn buckets(ts: &[i64], v: &[f64], from: i64, to: i64, n: usize) -> Vec<Option<f64>> {
+/// Points into `n` equal buckets over [from, to): mean per bucket (unrounded), None where empty.
+pub(crate) fn buckets(ts: &[i64], v: &[f64], from: i64, to: i64, n: usize) -> Vec<Option<f64>> {
     let step = ((to - from) as f64 / n as f64).max(1.0);
     let mut sum = vec![(0.0, 0u32); n];
     for (t, x) in ts.iter().zip(v) {
@@ -244,7 +244,7 @@ fn buckets(ts: &[i64], v: &[f64], from: i64, to: i64, n: usize) -> Vec<Option<f6
         sum[i].0 += x;
         sum[i].1 += 1;
     }
-    sum.into_iter().map(|(s, c)| (c > 0).then(|| (s / c as f64 * 10.0).round() / 10.0)).collect()
+    sum.into_iter().map(|(s, c)| (c > 0).then(|| s / c as f64)).collect()
 }
 
 /// GET /api/display/chart?period=today|1h|6h|24h|7d&points=240 — the four
@@ -265,7 +265,8 @@ pub async fn chart(State(st): State<AppState>, Query(q): Query<ChartQ>) -> Respo
     let c = st.db.lock().unwrap();
     for (k, dev, m) in CHART {
         let (ts, v) = crate::db::series(&c, dev, m, from, to.min(t), n as i64 * 2).unwrap_or_default();
-        out.insert(k.into(), serde_json::json!(buckets(&ts, &v, from, to, n)));
+        let b: Vec<Option<f64>> = buckets(&ts, &v, from, to, n).into_iter().map(|x| x.map(|x| (x * 10.0).round() / 10.0)).collect();
+        out.insert(k.into(), serde_json::json!(b));
     }
     let bands: Vec<(i64, Option<i64>)> = c
         .prepare_cached("SELECT start, end FROM outages WHERE start <= ?2 AND (end IS NULL OR end >= ?1) ORDER BY start")
