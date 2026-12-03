@@ -84,8 +84,6 @@ struct AppState {
     wizard: Arc<wizard::Store>,
     /// Boards in the router's USB (identify, first flash).
     usb: Arc<usb::Usb>,
-    /// Read-only tokens of wall displays.
-    displays: Arc<displays::Displays>,
 }
 
 #[derive(RustEmbed)]
@@ -148,7 +146,6 @@ async fn main() {
         discovery: Arc::new(discovery::Discovery::default()),
         wizard: Arc::new(wizard::Store::open(&data_dir)),
         usb: Arc::new(usb::Usb::default()),
-        displays: Arc::new(displays::Displays::open(&data_dir)),
     };
     {
         let c = db.lock().unwrap();

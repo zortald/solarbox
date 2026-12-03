@@ -43,14 +43,19 @@ No external services, no Let's Encrypt, no extra passwords to remember.
 - Everything except `/api/ingest`, `/healthz` and the login page needs a
   session. No second factor.
 
-## Wall displays (read-only)
+## Devices: native clients (wall displays, the tablet)
 
-A device that only shows the numbers (an old tablet with its own client, no
-browser) gets a display token instead of a login. Created and revoked on
-«Доступ» → «Табло»; shown once, kept only as SHA-256 in
+A Solarbox client that is not a browser (a tablet with its own native client)
+signs in with a device token instead of a password. Created and revoked on
+«Доступ» → «Устройства»; shown once, kept only as SHA-256 in
 `/data/displays.json`, together with the last time and IP it was used.
-Creating and revoking go to Telegram like logins. The token opens exactly one
-endpoint, nothing else:
+Creating and revoking go to Telegram like logins. Sent as
+`Authorization: Bearer <token>`. Two kinds:
+
+- **read-only** (`full: false`): opens `/api/display` and `/api/display/chart`
+  and nothing else;
+- **full** (`full: true`): everything a logged-in session can do; the user is
+  «устройство «name»». No expiry: revoke it on «Доступ».
 
 ```
 curl --insecure --pinnedpubkey 'sha256//<SB_PIN>' \

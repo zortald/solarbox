@@ -1,8 +1,9 @@
-//! Wall displays: read-only tokens for devices that only show the numbers (an
-//! old tablet with its own client, no browser). A token opens `GET
-//! /api/display` and nothing else; it is shown once when created, only its
-//! SHA-256 is kept (`displays.json` on the data volume). Created and revoked
-//! on the «Доступ» page by a logged-in user.
+//! Device tokens for Solarbox's own clients that are not browsers (a tablet
+//! with a native client). A read-only token opens `/api/display*` and nothing
+//! else; a full token is a login of its own (everything a session can do),
+//! seen as «устройство «name»». Shown once when created, only its SHA-256 is
+//! kept (`displays.json` on the data volume). Created and revoked on the
+//! «Доступ» page by a logged-in user; sent as `Authorization: Bearer <token>`.
 
 use crate::{auth, now, AppState};
 use axum::{
@@ -25,6 +26,9 @@ pub struct Display {
     /// Hex SHA-256 of the token.
     hash: String,
     pub created: i64,
+    /// Full rights (a login of its own); otherwise read-only.
+    #[serde(default)]
+    pub full: bool,
     /// Last request with this token (0 = never).
     #[serde(default)]
     pub seen: i64,
@@ -67,7 +71,7 @@ impl Displays {
     }
 
     /// New display; returns (id, token). The token is not kept.
-    pub fn add(&self, name: &str) -> (String, String) {
+    pub fn add(&self, name: &str, full: bool) -> (String, String) {
         let token = auth::random_hex(16);
         let id = auth::random_hex(4);
         let mut list = self.list.lock().unwrap();
@@ -76,6 +80,7 @@ impl Displays {
             name: name.to_string(),
             hash: auth::sha256_hex(token.as_bytes()),
             created: now(),
+            full,
             seen: 0,
             ip: String::new(),
             saved_seen: 0,
@@ -97,8 +102,9 @@ impl Displays {
         self.list.lock().unwrap().clone()
     }
 
-    /// The display's name if `Authorization: Bearer <token>` is one of ours.
-    pub fn check(&self, h: &HeaderMap, ip: &str) -> Option<String> {
+    /// (name, full rights) if `Authorization: Bearer <token>` is one of ours;
+    /// `ip` (when known) is remembered for the «Доступ» page.
+    pub fn check(&self, h: &HeaderMap, ip: Option<&str>) -> Option<(String, bool)> {
         let tok = h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
         if tok.is_empty() {
             return None;
@@ -108,16 +114,18 @@ impl Displays {
         let mut list = self.list.lock().unwrap();
         let d = list.iter_mut().find(|d| auth::ct_eq(d.hash.as_bytes(), hash.as_bytes()))?;
         d.seen = t;
-        let name = d.name.clone();
-        let moved = d.ip != ip;
-        d.ip = ip.to_string();
+        let found = (d.name.clone(), d.full);
+        let moved = ip.is_some_and(|ip| d.ip != ip);
+        if let Some(ip) = ip {
+            d.ip = ip.to_string();
+        }
         if moved || t - d.saved_seen >= SEEN_SAVE {
             d.saved_seen = t;
             let snapshot = list.clone();
             drop(list);
             self.save(&snapshot);
         }
-        Some(name)
+        Some(found)
     }
 }
 
@@ -268,9 +276,14 @@ pub async fn chart(State(st): State<AppState>, Query(q): Query<ChartQ>) -> Respo
     Json(serde_json::Value::Object(out)).into_response()
 }
 
+/// How a full device appears as a user (sessions, Telegram).
+pub fn user_name(name: &str) -> String {
+    format!("устройство «{name}»")
+}
+
 pub async fn list(State(st): State<AppState>) -> Response {
-    let v: Vec<_> = st.displays.list().iter().map(|d| serde_json::json!({
-        "id": d.id, "name": d.name, "created": d.created, "seen": d.seen, "ip": d.ip,
+    let v: Vec<_> = st.auth.displays.list().iter().map(|d| serde_json::json!({
+        "id": d.id, "name": d.name, "full": d.full, "created": d.created, "seen": d.seen, "ip": d.ip,
     })).collect();
     Json(serde_json::json!({ "displays": v })).into_response()
 }
@@ -278,6 +291,8 @@ pub async fn list(State(st): State<AppState>) -> Response {
 #[derive(Deserialize)]
 pub struct AddBody {
     name: String,
+    #[serde(default)]
+    full: bool,
 }
 
 pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(b): Json<AddBody>) -> Response {
@@ -285,17 +300,22 @@ pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "нужно название" }))).into_response();
     }
-    let (id, token) = st.displays.add(&name);
-    eprintln!("[displays] added «{name}» from {}", addr.ip().to_canonical());
-    crate::access::notify(&st, format!("📟 solarbox: создан доступ для табло «{name}» (только чтение)"));
+    let (id, token) = st.auth.displays.add(&name, b.full);
+    let ip = addr.ip().to_canonical();
+    eprintln!("[displays] added «{name}» ({}) from {ip}", if b.full { "full" } else { "read-only" });
+    crate::access::notify(&st, if b.full {
+        format!("🔑 solarbox: создан ключ устройства «{name}» с полным управлением\nIP {ip}")
+    } else {
+        format!("📟 solarbox: создан ключ табло «{name}» (только чтение)\nIP {ip}")
+    });
     Json(serde_json::json!({ "ok": true, "id": id, "token": token })).into_response()
 }
 
 pub async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Response {
-    match st.displays.remove(&id) {
+    match st.auth.displays.remove(&id) {
         Some(name) => {
             eprintln!("[displays] removed «{name}»");
-            crate::access::notify(&st, format!("📟 solarbox: доступ табло «{name}» отозван"));
+            crate::access::notify(&st, format!("📟 solarbox: ключ устройства «{name}» отозван"));
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "ok": false, "error": "нет такого табло" }))).into_response(),
@@ -323,17 +343,21 @@ mod tests {
     fn token_roundtrip_revoke_and_restart() {
         let d = tmp("rt");
         let s = Displays::open(&d);
-        let (id, tok) = s.add("Кухня");
-        assert_eq!(s.check(&bearer(&tok), "10.0.0.7").as_deref(), Some("Кухня"));
-        assert!(s.check(&bearer("nope"), "10.0.0.7").is_none());
-        assert!(s.check(&HeaderMap::new(), "10.0.0.7").is_none());
+        let (id, tok) = s.add("Кухня", false);
+        let (_, full) = s.add("Планшет", true);
+        let ip = Some("10.0.0.7");
+        assert_eq!(s.check(&bearer(&tok), ip), Some(("Кухня".to_string(), false)));
+        assert_eq!(s.check(&bearer(&full), None), Some(("Планшет".to_string(), true)));
+        assert!(s.check(&bearer("nope"), ip).is_none());
+        assert!(s.check(&HeaderMap::new(), ip).is_none());
         assert!(!std::fs::read_to_string(d.join("displays.json")).unwrap().contains(&tok), "token stored in clear");
         let s2 = Displays::open(&d);
-        assert_eq!(s2.check(&bearer(&tok), "10.0.0.7").as_deref(), Some("Кухня"), "kept across restart");
+        assert_eq!(s2.check(&bearer(&tok), ip).map(|x| x.0).as_deref(), Some("Кухня"), "kept across restart");
         assert_eq!(s2.list()[0].ip, "10.0.0.7");
         assert_eq!(s2.remove(&id).as_deref(), Some("Кухня"));
-        assert!(s2.check(&bearer(&tok), "10.0.0.7").is_none());
-        assert!(Displays::open(&d).list().is_empty());
+        assert!(s2.check(&bearer(&tok), ip).is_none());
+        assert_eq!(Displays::open(&d).list().len(), 1);
+        assert!(Displays::open(&d).list()[0].full);
     }
 
     fn row(d: &str, m: &str, v: f64, ts: i64) -> (String, String, f64, i64) {

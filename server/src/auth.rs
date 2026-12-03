@@ -58,6 +58,8 @@ pub struct Auth {
     emergency: String,
     /// First-run link: hash of a one-time token and when it expires.
     setup: Mutex<Option<(String, i64)>>,
+    /// Device tokens (native clients): read-only or full.
+    pub displays: crate::displays::Displays,
 }
 
 /// How long the first-run link works.
@@ -103,7 +105,8 @@ impl Auth {
                 }
             }
         };
-        Auth { path, sessions: Mutex::new(sessions), fails: Mutex::new(HashMap::new()), emergency, setup: Mutex::new(None) }
+        let displays = crate::displays::Displays::open(dir);
+        Auth { path, sessions: Mutex::new(sessions), fails: Mutex::new(HashMap::new()), emergency, setup: Mutex::new(None), displays }
     }
 
     fn save(&self, list: &[Session]) {
@@ -115,10 +118,14 @@ impl Auth {
     }
 
     /// The logged-in user for this request ("" = emergency password), if any.
-    /// A session cookie or, for scripts, `X-Admin: <emergency password>`.
+    /// A session cookie, a full device token (`Authorization: Bearer`) or, for
+    /// scripts, `X-Admin: <emergency password>`.
     pub fn user(&self, h: &HeaderMap) -> Option<String> {
         if let Some(p) = h.get("x-admin").and_then(|v| v.to_str().ok()) {
             return ct_eq(p.as_bytes(), self.emergency.as_bytes()).then(String::new);
+        }
+        if h.contains_key(header::AUTHORIZATION) {
+            return self.displays.check(h, None).filter(|d| d.1).map(|d| crate::displays::user_name(&d.0));
         }
         let hash = sha256_hex(cookie(h)?.as_bytes());
         let t = now();
@@ -330,15 +337,19 @@ fn open_path(p: &str) -> bool {
 /// for everything else.
 pub async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let p = req.uri().path();
-    if open_path(p) || st.auth.user(req.headers()).is_some() {
+    if open_path(p) {
         return next.run(req).await;
     }
-    // A wall display's read-only token opens its one endpoint and nothing else.
-    if crate::displays::display_path(p) {
-        let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical().to_string()).unwrap_or_default();
-        if st.displays.check(req.headers(), &ip).is_some() {
-            return next.run(req).await;
+    // Device token: a full one is a login, a read-only one opens the display endpoints only.
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical().to_string());
+        if let Some((_, full)) = st.auth.displays.check(req.headers(), ip.as_deref()) {
+            if full || crate::displays::display_path(p) {
+                return next.run(req).await;
+            }
         }
+    } else if st.auth.user(req.headers()).is_some() {
+        return next.run(req).await;
     }
     if p.starts_with("/api/") {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false, "error": "нужно войти", "login": true }))).into_response();

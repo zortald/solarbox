@@ -55,10 +55,10 @@
         <p class="muted small">Совпадает — принимайте, это solarbox. Не совпадает — кто-то подменяет соединение, пароль не вводите. Отпечаток не меняется никогда, он же приходит в Telegram при открытии доступа.</p>
         <details><summary class="small">Для скриптов</summary><pre>SB_PIN=${esc(d.pin)}</pre></details>
       </div>
-      <div class="panel"><h2>Табло</h2>
-        <p class="small">Устройство, которое только показывает данные (планшет на стене со своей программой), получает отдельный ключ. Он открывает одну сводку <code>/api/display</code> и больше ничего: ни настроек, ни плат, ни роутера.</p>
-        ${disp.map((x) => `<div class="frow"><span>${esc(x.name)}<br><span class="muted small">создан ${when(x.created)}${x.seen ? ` · ${esc(x.ip)}` : ' · ещё не заходило'}</span></span><span class="muted small">${x.seen ? when(x.seen) : ''}</span><button class="btn xs danger" data-del="${esc(x.id)}">Отозвать</button></div>`).join('')}
-        <div class="row" style="margin-top:8px"><button class="btn" id="ac-disp">Добавить табло</button></div>
+      <div class="panel"><h2>Устройства</h2>
+        <p class="small">Программа solarbox на планшете или табло входит не паролем, а своим ключом. <b>Только чтение</b> — ключ открывает сводку <code>/api/display</code> и больше ничего. <b>Управление</b> — ключ даёт всё, что даёт вход паролем, поэтому выдавайте его только устройству, которое стоит в доме.</p>
+        ${disp.map((x) => `<div class="frow"><span>${esc(x.name)} · ${x.full ? '<b>управление</b>' : 'только чтение'}<br><span class="muted small">создан ${when(x.created)}${x.seen ? ` · ${esc(x.ip)}` : ' · ещё не заходило'}</span></span><span class="muted small">${x.seen ? when(x.seen) : ''}</span><button class="btn xs danger" data-del="${esc(x.id)}">Отозвать</button></div>`).join('')}
+        <div class="row" style="margin-top:8px"><button class="btn" id="ac-disp" data-full="">Добавить табло (только чтение)</button><button class="btn" id="ac-dev" data-full="1">Добавить устройство с управлением</button></div>
         <div id="ac-disp-new"></div>
       </div>
       <div class="panel"><h2>Кто вошёл</h2>
@@ -76,20 +76,21 @@
     if ($('#ac-svc')) $('#ac-svc').onclick = () => change('service', null);
     $('#access').querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => {
       const x = disp.find((y) => y.id === b.dataset.del);
-      if (!(await ask(`Отозвать ключ табло «${x?.name}»? Оно перестанет получать данные.`, { ok: 'Отозвать', danger: true }))) return;
+      if (!(await ask(`Отозвать ключ «${x?.name}»? Устройство сразу потеряет доступ.`, { ok: 'Отозвать', danger: true }))) return;
       try { await api('/api/displays/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }); toast('Ключ отозван'); } catch (e) { toast(e.message, true); }
       load();
     }));
-    $('#ac-disp').onclick = async () => {
-      const name = await askText('Название табло (например, «Планшет на кухне»)', { ok: 'Создать', plain: true });
+    const addDevice = async (full) => {
+      const name = await askText('Название устройства (например, «Планшет на кухне»)', { ok: 'Дальше', plain: true });
       if (!name) return;
+      if (full && !(await ask(`«${name}» получит полное управление solarbox — инвертор, BMS, автоматизации, доступ. Создать ключ?`, { ok: 'Создать' }))) return;
       let r;
-      try { r = await api('/api/displays', { json: { name } }); } catch (e) { toast(e.message, true); return; }
+      try { r = await api('/api/displays', { json: { name, full } }); } catch (e) { toast(e.message, true); return; }
       await load();
       const host = location.host;
       $('#ac-disp-new').innerHTML = `<p class="small"><b>Ключ показан один раз</b> — сохраните его в программе табло. Потеряли — отзовите и создайте новый.</p>
         <div class="frow"><code style="word-break:break-all">${esc(r.token)}</code><span></span><button class="btn xs" data-copy="${esc(r.token)}">Копировать</button></div>
-        <p class="small">Запрос (сертификат проверяется по его ключу, <code>--insecure</code> отключает только проверку подписи центра сертификации):</p>
+        <p class="small">Адрес <code>https://${esc(host)}</code>, сертификат проверяется по ключу <code>${esc(d.pin)}</code>. Проверка:</p>
         <pre>curl --insecure --pinnedpubkey 'sha256//${esc(d.pin)}' \\
   -H 'Authorization: Bearer ${esc(r.token)}' \\
   https://${esc(host)}/api/display</pre>`;
@@ -97,6 +98,8 @@
         try { await navigator.clipboard.writeText(b.dataset.copy); toast('Скопировано'); } catch (e) { toast(b.dataset.copy); }
       }));
     };
+    $('#ac-disp').onclick = () => addDevice(false);
+    $('#ac-dev').onclick = () => addDevice(true);
     $('#ac-all').onclick = async () => {
       if (!(await ask('Закрыть все сессии на всех устройствах, включая эту?', { ok: 'Выйти везде', danger: true }))) return;
       try { await api('/api/logout-all', { method: 'POST' }); } catch (e) { /* login page anyway */ }
