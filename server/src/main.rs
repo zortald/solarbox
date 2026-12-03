@@ -286,6 +286,7 @@ async fn main() {
         .route("/api/logout-all", post(auth::logout_all))
         .route("/api/me", get(auth::me))
         .route("/api/display", get(displays::api))
+        .route("/api/display/chart", get(displays::chart))
         .route("/api/displays", get(displays::list).post(displays::add))
         .route("/api/displays/:id", axum::routing::delete(displays::remove))
         .route("/api/access", get(access::get))

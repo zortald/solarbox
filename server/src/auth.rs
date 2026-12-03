@@ -334,7 +334,7 @@ pub async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Respo
         return next.run(req).await;
     }
     // A wall display's read-only token opens its one endpoint and nothing else.
-    if p == "/api/display" {
+    if crate::displays::display_path(p) {
         let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical().to_string()).unwrap_or_default();
         if st.displays.check(req.headers(), &ip).is_some() {
             return next.run(req).await;

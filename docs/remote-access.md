@@ -81,6 +81,14 @@ it asks:
 - `batt_w`: + charging, − discharging (BMS, else from the inverter's currents).
 - `today_kwh`: the server's integrated totals for the local day.
 
+`GET /api/display/chart?period=today&points=240` (same token) is the
+dashboard's power-flow chart: `period` is `today` (local 00:00–24:00, the
+default), `1h`, `6h`, `24h` or `7d`; `points` 24–720. The series `pv`, `load`
+(W), `batt` (W, + charging) and `soc` (%) come in `points` equal buckets from
+`from` to `to` (`step` seconds each), `null` where there is no data;
+`outages` is `[[start, end], …]` (an open outage ends now). ≈5 KB for 240
+points — fetch it about once a minute, like the dashboard.
+
 ## Firewall
 
 The default MikroTik input chain drops everything not from the LAN list and

@@ -6,7 +6,7 @@
 
 use crate::{auth, now, AppState};
 use axum::{
-    extract::{ConnectInfo, Json, Path, State},
+    extract::{ConnectInfo, Json, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -195,6 +195,79 @@ pub async fn api(State(st): State<AppState>) -> Response {
     Json(summary(&rows, &today, st.outages.current_start(), t)).into_response()
 }
 
+/// Paths a display token opens.
+pub fn display_path(p: &str) -> bool {
+    matches!(p, "/api/display" | "/api/display/chart")
+}
+
+#[derive(Deserialize)]
+pub struct ChartQ {
+    period: Option<String>,
+    points: Option<i64>,
+}
+
+/// The dashboard's «Энергопоток» chart series (Солнце, Дом, АКБ ±, Заряд АКБ).
+const CHART: [(&str, &str, &str); 4] = [("pv", "inverter", "pv_w"), ("load", "inverter", "ac_out_w"), ("batt", "bms", "bms_w"), ("soc", "bms", "soc")];
+
+/// Window of a dashboard period preset; «today» = local 00:00–24:00.
+fn window(period: &str, t: i64, tz: &crate::tz::Tz) -> Option<(i64, i64)> {
+    Some(match period {
+        "1h" => (t - 3_600, t),
+        "6h" => (t - 21_600, t),
+        "today" => {
+            let m = t - tz.local(t).rem_euclid(86_400);
+            (m, m + 86_400)
+        }
+        "24h" => (t - 86_400, t),
+        "7d" => (t - 604_800, t),
+        _ => return None,
+    })
+}
+
+/// Points into `n` equal buckets over [from, to): mean per bucket, None where empty.
+fn buckets(ts: &[i64], v: &[f64], from: i64, to: i64, n: usize) -> Vec<Option<f64>> {
+    let step = ((to - from) as f64 / n as f64).max(1.0);
+    let mut sum = vec![(0.0, 0u32); n];
+    for (t, x) in ts.iter().zip(v) {
+        if *t < from || *t >= to || !x.is_finite() {
+            continue;
+        }
+        let i = (((t - from) as f64 / step) as usize).min(n - 1);
+        sum[i].0 += x;
+        sum[i].1 += 1;
+    }
+    sum.into_iter().map(|(s, c)| (c > 0).then(|| (s / c as f64 * 10.0).round() / 10.0)).collect()
+}
+
+/// GET /api/display/chart?period=today|1h|6h|24h|7d&points=240 — the four
+/// series in equal time buckets (null = no data) plus outage bands.
+pub async fn chart(State(st): State<AppState>, Query(q): Query<ChartQ>) -> Response {
+    let t = now();
+    let tz = st.config.get().timezone;
+    let period = q.period.as_deref().unwrap_or("today");
+    let Some((from, to)) = window(period, t, &tz) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "period: today, 1h, 6h, 24h или 7d" }))).into_response();
+    };
+    let n = q.points.unwrap_or(240).clamp(24, 720) as usize;
+    let mut out = serde_json::Map::new();
+    out.insert("period".into(), serde_json::json!(period));
+    out.insert("from".into(), serde_json::json!(from));
+    out.insert("to".into(), serde_json::json!(to));
+    out.insert("step".into(), serde_json::json!((to - from) as f64 / n as f64));
+    let c = st.db.lock().unwrap();
+    for (k, dev, m) in CHART {
+        let (ts, v) = crate::db::series(&c, dev, m, from, to.min(t), n as i64 * 2).unwrap_or_default();
+        out.insert(k.into(), serde_json::json!(buckets(&ts, &v, from, to, n)));
+    }
+    let bands: Vec<(i64, Option<i64>)> = c
+        .prepare_cached("SELECT start, end FROM outages WHERE start <= ?2 AND (end IS NULL OR end >= ?1) ORDER BY start")
+        .and_then(|mut s| s.query_map(rusqlite::params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    drop(c);
+    out.insert("outages".into(), serde_json::json!(bands.iter().map(|(s, e)| [*s, e.unwrap_or(t)]).collect::<Vec<_>>()));
+    Json(serde_json::Value::Object(out)).into_response()
+}
+
 pub async fn list(State(st): State<AppState>) -> Response {
     let v: Vec<_> = st.displays.list().iter().map(|d| serde_json::json!({
         "id": d.id, "name": d.name, "created": d.created, "seen": d.seen, "ip": d.ip,
@@ -290,6 +363,18 @@ mod tests {
         assert_eq!(v["today_kwh"]["pv"], 3.46);
         assert_eq!(v["today_kwh"]["grid"], 0.0);
         assert!(v.get("other").is_none());
+    }
+
+    #[test]
+    fn chart_buckets_and_today() {
+        let b = buckets(&[0, 10, 55, 99, 100, -1], &[1.0, 3.0, 5.0, 7.0, 9.0, 9.0], 0, 100, 4);
+        assert_eq!(b, vec![Some(2.0), None, Some(5.0), Some(7.0)]);
+        let tz = crate::tz::Tz::default();
+        let (a, z) = window("today", 1_796_332_173, &tz).unwrap();
+        assert_eq!(z - a, 86_400);
+        assert_eq!(tz.minute_of_day(a), 0);
+        assert!(a <= 1_796_332_173 && 1_796_332_173 < z);
+        assert!(window("1y", 0, &tz).is_none());
     }
 
     #[test]
