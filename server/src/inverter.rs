@@ -175,18 +175,21 @@ struct Raw {
     pv_balance: Option<bool>,
 }
 
-async fn read(st: &AppState) -> Raw {
+/// `brief`: only what the main page's «Режим работы» shows (mode, QPIRI,
+/// output priority) — the same five reads it always made.
+async fn read(st: &AppState, brief: bool) -> Raw {
     let s = |v: Option<Value>| v.and_then(|v| v.as_str().map(String::from));
     let b = |v: Option<Value>| v.and_then(|v| v.as_bool());
     let e = |p: String| async move { boards::value(st, BOARD, &p).await };
+    let opt = |p: String| async move { if brief { None } else { e(p).await } };
     let (qpiri, qflag, mode, o0, o1, o2, pvb) = tokio::join!(
         e(format!("text_sensor/{P}raw qpiri")),
-        e(format!("text_sensor/{P}raw qflag")),
+        opt(format!("text_sensor/{P}raw qflag")),
         e(format!("text_sensor/{P}device_mode")),
         e(format!("switch/{P}{}", OUT[0].1)),
         e(format!("switch/{P}{}", OUT[1].1)),
         e(format!("switch/{P}{}", OUT[2].1)),
-        e(format!("switch/{P}pv_power_balance")),
+        opt(format!("switch/{P}pv_power_balance")),
     );
     Raw { qpiri: s(qpiri), qflag: s(qflag), mode: s(mode), out: [b(o0), b(o1), b(o2)], pv_balance: b(pvb) }
 }
@@ -228,9 +231,15 @@ fn state(r: &Raw) -> Value {
     })
 }
 
-/// GET /api/inverter
-pub async fn get(State(st): State<AppState>) -> Response {
-    Json(state(&read(&st).await)).into_response()
+#[derive(Deserialize)]
+pub struct GetQ {
+    #[serde(default)]
+    brief: Option<String>,
+}
+
+/// GET /api/inverter[?brief=1] — read from the board on request, as the page always did.
+pub async fn get(State(st): State<AppState>, axum::extract::Query(q): axum::extract::Query<GetQ>) -> Response {
+    Json(state(&read(&st, q.brief.is_some()).await)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -304,7 +313,7 @@ pub async fn set(State(st): State<AppState>, Json(b): Json<SetBody>) -> Response
             boards::act(&st, BOARD, path, action, value.as_deref()).await.map_err(|f| f.text().to_string())?;
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                let r = read(&st).await;
+                let r = read(&st, false).await;
                 if check(&r) {
                     return Ok(r);
                 }

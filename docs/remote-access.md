@@ -156,7 +156,9 @@ server; the web page and native clients only render what it describes.
   `settings` `[{id, label, value, text, options:[[v,t]…]} | {id, label, value,
   text, min, max, step, unit}]` (empty until QPIRI is read), `flags` `[{id,
   label, on}]`, `pv_power_balance`, `raw: {qpiri, qflag}`. Reads the board
-  (≈7 entity requests), so poll it every 15 s at most.
+  (7 entity requests), so poll it every 15 s at most. `?brief=1` reads only
+  mode, QPIRI and output priority (5 requests; flags and `pv_power_balance`
+  stay null) — what the main page's «Режим работы» needs.
 - `POST /api/inverter {"id": …, "value": "…"}`: `id` is a setting id
   (`pcp`, `pgr`, `pbt`, `much`, `mch`, `pbcv`, `pbdv`, `psdv`, `pcvv`,
   `pbft`, `freq`), `output_priority`, `pv_power_balance` or `flag_<letter>`

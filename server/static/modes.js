@@ -8,7 +8,7 @@
   let S = null, at = 0, busy = false;
 
   async function read() {
-    try { S = await api('/api/inverter'); } catch (e) { S = null; }
+    try { S = await api('/api/inverter?brief=1'); } catch (e) { S = null; }
     render();
   }
 
