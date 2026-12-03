@@ -290,6 +290,7 @@ async fn main() {
         .route("/api/bms/calibration", axum::routing::post(bms::set))
         .route("/api/bms/cells_chart", get(bms::cells_chart))
         .route("/api/display", get(displays::api))
+        .route("/api/hello", get(displays::hello))
         .route("/api/display/chart", get(displays::chart))
         .route("/api/displays", get(displays::list).post(displays::add))
         .route("/api/displays/:id", axum::routing::delete(displays::remove))

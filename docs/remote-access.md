@@ -57,6 +57,20 @@ Creating and revoking go to Telegram like logins. Sent as
 - **full** (`full: true`): everything a logged-in session can do; the user is
   «устройство «name»». No expiry: revoke it on «Доступ».
 
+Pairing by QR (no typing on the device): the device makes a 32-hex token
+itself and shows a QR with `https://<solarbox>/#pair?h=<sha256 hex of the
+token>&n=<name>&p=<key pin it sees, base64 or base64url>`. Only the hash
+leaves the device. A phone that opens it signs in if needed, then the page
+compares `p` with the server's own pin — a mismatch means the device talks
+to someone else and nothing is added — and asks «С управлением» / «Только
+чтение»; `POST /api/displays {"name", "full", "hash"}` stores the hash (64
+hex, not already present) and answers `{ok, id}` without a token. The device
+polls with `Authorization: Bearer <token>` until it gets 200; a wrong or not
+yet added token is a plain 401: no lockout, no log line, no notification.
+
+`GET /api/hello` (no sign-in) answers `{"app": "solarbox", "name": <site
+name>}` so a device scanning the LAN can recognise a Solarbox.
+
 ```
 curl --insecure --pinnedpubkey 'sha256//<SB_PIN>' \
   -H 'Authorization: Bearer <token>' https://<solarbox>/api/display

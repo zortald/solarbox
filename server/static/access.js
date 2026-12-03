@@ -47,7 +47,8 @@
         ${s ? `<div class="facts wide" style="margin-top:10px;word-break:break-all">
           <div><span>WAN</span><b class="small">${esc(s.wan.join(', ') || '—')}</b></div>
           <div><span>IP Cloud</span><b class="small">${s.ddns_enabled ? esc(s.ddns_name || 'включён') : 'выключен'}</b></div>
-          <div><span>Роутер</span><b class="small">${esc(d.router || '—')}</b></div></div>` : ''}
+          <div><span>Роутер в сети</span><b class="small">${esc(s.lan?.join(', ') || '—')}</b></div>
+          <div><span>Внутренняя связь</span><b class="small muted">solarbox ${esc(d.own_ip || '—')}<br>роутер ${esc((d.router || '—').replace(/^https?:\/\//, ''))}</b></div></div>` : ''}
       </div>
       <div class="panel"><h2>Сертификат</h2>
         <p class="small">Сертификат solarbox самоподписанный, поэтому браузер на новом устройстве предупредит «соединение не защищено». Перед тем как согласиться, откройте в браузере сведения о сертификате и сверьте отпечаток SHA-256 с этим:</p>
@@ -121,6 +122,31 @@
     } catch (e) { toast(e.message, true); }
     load();
   }
+
+  // QR pairing: the device made its key itself and shows only its SHA-256 (h),
+  // its name (n) and the certificate key pin it sees (p). A different pin means
+  // the device talks to someone else — never add it then.
+  SB.pair = async (hash) => {
+    const q = new URLSearchParams(hash.slice(hash.indexOf('?') + 1));
+    const h = (q.get('h') || '').toLowerCase(), n = (q.get('n') || 'Устройство').trim().slice(0, 40), p = q.get('p') || '';
+    history.replaceState(null, '', '/#access');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    let me; try { me = await api('/api/me'); } catch (e) { toast(e.message, true); return; }
+    const norm = (x) => x.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    if (!/^[0-9a-f]{64}$/.test(h)) { await ask('Код устройства в QR повреждён. Покажите QR ещё раз.', { ok: 'Понятно', danger: false }); return; }
+    if (!p || norm(p) !== norm(me.pin)) {
+      await ask(`⚠ «${n}» видит другой сертификат, чем у этого solarbox. Его соединение перехвачено, или оно нашло другой сервер. Устройство НЕ добавлено.`, { ok: 'Понятно', danger: true });
+      return;
+    }
+    const r = await ask(`Добавить устройство «${n}»?\n\n«С управлением» — полный доступ, как вход паролем: инвертор, BMS, автоматизации, доступ.\n«Только чтение» — только показ данных.`,
+      { ok: 'С управлением', extra: 'Только чтение', danger: false });
+    if (!r) return;
+    try {
+      await api('/api/displays', { json: { name: n, full: r === true, hash: h } });
+      toast(`Готово: «${n}» подключится само через пару секунд`);
+    } catch (e) { toast(e.message, true); }
+    if (location.hash === '#access') load();
+  };
 
   page('access', { show: load });
 })();

@@ -212,7 +212,7 @@ pub async fn get(State(st): State<AppState>, h: HeaderMap) -> Response {
     match status {
         Ok(s) => {
             v["status"] = serde_json::json!({
-                "wan": s.wan, "wan_list": s.wan_list, "cloud_ip": s.cloud_ip, "ddns_enabled": s.ddns_enabled,
+                "wan": s.wan, "lan": s.lan, "wan_list": s.wan_list, "cloud_ip": s.cloud_ip, "ddns_enabled": s.ddns_enabled,
                 "ddns_name": s.ddns_name, "public_ip": s.public_ip(), "grey": s.grey(), "open_port": s.open_port(),
                 "rules": s.rules.len(), "old_rule": s.old_rule,
             });

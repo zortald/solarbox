@@ -329,7 +329,7 @@ pub fn browser(ua: &str) -> String {
 
 /// Paths reachable without a session.
 fn open_path(p: &str) -> bool {
-    matches!(p, "/api/ingest" | "/healthz" | "/login.html" | "/api/login" | "/api/logout" | "/start" | "/style.css" | "/manifest.webmanifest")
+    matches!(p, "/api/ingest" | "/healthz" | "/api/hello" | "/login.html" | "/api/login" | "/api/logout" | "/start" | "/style.css" | "/manifest.webmanifest")
         || (p.starts_with("/icon-") && p.ends_with(".png"))
 }
 
@@ -446,7 +446,7 @@ pub async fn me(State(st): State<AppState>, h: HeaderMap) -> Response {
     let list: Vec<_> = st.auth.list().iter().map(|s| serde_json::json!({
         "user": s.user, "created": s.created, "seen": s.seen, "ip": s.ip, "browser": browser(&s.ua),
     })).collect();
-    Json(serde_json::json!({ "user": me, "sessions": list })).into_response()
+    Json(serde_json::json!({ "user": me, "sessions": list, "pin": st.tls.pin })).into_response()
 }
 
 #[cfg(test)]
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn open_paths() {
-        for p in ["/api/ingest", "/healthz", "/login.html", "/icon-192.png", "/api/login"] { assert!(open_path(p), "{p}"); }
+        for p in ["/api/ingest", "/healthz", "/api/hello", "/login.html", "/icon-192.png", "/api/login"] { assert!(open_path(p), "{p}"); }
         for p in ["/", "/index.html", "/api/latest", "/api/stream", "/core.js", "/icon-x.js"] { assert!(!open_path(p), "{p}"); }
     }
 

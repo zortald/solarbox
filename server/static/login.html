@@ -39,7 +39,7 @@
         const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user: document.getElementById('user').value, password: document.getElementById('pw').value }) });
         const d = await r.json().catch(() => ({}));
-        if (r.ok) { location.href = '/'; return; }
+        if (r.ok) { location.href = '/' + location.hash; return; }
         err.textContent = d.error || 'HTTP ' + r.status;
       } catch (e) { err.textContent = 'сервер недоступен'; }
       go.disabled = false;

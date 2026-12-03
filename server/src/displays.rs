@@ -73,12 +73,30 @@ impl Displays {
     /// New display; returns (id, token). The token is not kept.
     pub fn add(&self, name: &str, full: bool) -> (String, String) {
         let token = auth::random_hex(16);
+        let id = self.insert(name, full, auth::sha256_hex(token.as_bytes()));
+        (id, token)
+    }
+
+    /// Pairing from the device's QR: it made the token itself and shows only
+    /// its SHA-256 (64 hex), so the token never leaves the device.
+    pub fn add_hash(&self, name: &str, full: bool, hash: &str) -> Result<String, &'static str> {
+        let hash = hash.trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("неверный код устройства");
+        }
+        if self.list.lock().unwrap().iter().any(|d| d.hash == hash) {
+            return Err("это устройство уже добавлено");
+        }
+        Ok(self.insert(name, full, hash))
+    }
+
+    fn insert(&self, name: &str, full: bool, hash: String) -> String {
         let id = auth::random_hex(4);
         let mut list = self.list.lock().unwrap();
         list.push(Display {
             id: id.clone(),
             name: name.to_string(),
-            hash: auth::sha256_hex(token.as_bytes()),
+            hash,
             created: now(),
             full,
             seen: 0,
@@ -86,7 +104,7 @@ impl Displays {
             saved_seen: 0,
         });
         self.save(&list);
-        (id, token)
+        id
     }
 
     /// Revoke; returns the display's name.
@@ -277,6 +295,11 @@ pub async fn chart(State(st): State<AppState>, Query(q): Query<ChartQ>) -> Respo
     Json(serde_json::Value::Object(out)).into_response()
 }
 
+/// GET /api/hello (open) — lets a device scanning the LAN recognise a Solarbox.
+pub async fn hello(State(st): State<AppState>) -> Response {
+    Json(serde_json::json!({ "app": "solarbox", "name": st.config.get().site_name })).into_response()
+}
+
 /// How a full device appears as a user (sessions, Telegram).
 pub fn user_name(name: &str) -> String {
     format!("устройство «{name}»")
@@ -294,6 +317,9 @@ pub struct AddBody {
     name: String,
     #[serde(default)]
     full: bool,
+    /// SHA-256 (hex) of a token the device made itself (QR pairing).
+    #[serde(default)]
+    hash: Option<String>,
 }
 
 pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(b): Json<AddBody>) -> Response {
@@ -301,7 +327,16 @@ pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "нужно название" }))).into_response();
     }
-    let (id, token) = st.auth.displays.add(&name, b.full);
+    let (id, token) = match b.hash.as_deref() {
+        Some(h) => match st.auth.displays.add_hash(&name, b.full, h) {
+            Ok(id) => (id, None),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+        },
+        None => {
+            let (id, t) = st.auth.displays.add(&name, b.full);
+            (id, Some(t))
+        }
+    };
     let ip = addr.ip().to_canonical();
     eprintln!("[displays] added «{name}» ({}) from {ip}", if b.full { "full" } else { "read-only" });
     crate::access::notify(&st, if b.full {
@@ -309,7 +344,11 @@ pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     } else {
         format!("📟 solarbox: создан ключ табло «{name}» (только чтение)\nIP {ip}")
     });
-    Json(serde_json::json!({ "ok": true, "id": id, "token": token })).into_response()
+    let mut out = serde_json::json!({ "ok": true, "id": id });
+    if let Some(t) = token {
+        out["token"] = t.into();
+    }
+    Json(out).into_response()
 }
 
 pub async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Response {
@@ -338,6 +377,19 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
         h
+    }
+
+    #[test]
+    fn pairing_by_hash() {
+        let d = tmp("pair");
+        let s = Displays::open(&d);
+        let tok = "00112233445566778899aabbccddeeff";
+        let h = auth::sha256_hex(tok.as_bytes());
+        s.add_hash("Планшет", true, &h.to_uppercase()).unwrap();
+        assert_eq!(s.check(&bearer(tok), None), Some(("Планшет".to_string(), true)));
+        assert!(s.add_hash("again", true, &h).is_err(), "duplicate");
+        assert!(s.add_hash("bad", true, "abc").is_err());
+        assert!(s.add_hash("bad", true, &"z".repeat(64)).is_err());
     }
 
     #[test]

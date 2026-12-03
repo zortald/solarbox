@@ -200,6 +200,9 @@ pub fn is_grey(ip: std::net::Ipv4Addr) -> bool {
 pub struct Status {
     /// Addresses on interfaces of the WAN list.
     pub wan: Vec<String>,
+    /// The router's own addresses in the site's network (not WAN, not the
+    /// container's veth link), without the mask.
+    pub lan: Vec<String>,
     /// The address the internet sees (IP Cloud), when known.
     pub cloud_ip: Option<String>,
     pub ddns_enabled: bool,
@@ -239,9 +242,17 @@ pub fn status(c: &Cred) -> Result<Status, String> {
     let members = list("/interface/list/member?list=WAN", c)?;
     st.wan_list = !list("/interface/list?name=WAN", c)?.is_empty();
     let ifs: Vec<&str> = members.iter().map(|m| s(m, "interface")).collect();
+    let gw = base().and_then(|b| b.split("://").nth(1).and_then(|h| h.split(['/', ':']).next()).map(String::from));
     for a in list("/ip/address", c)? {
-        if ifs.contains(&s(&a, "interface")) && s(&a, "disabled") != "true" {
-            st.wan.push(s(&a, "address").to_string());
+        if s(&a, "disabled") == "true" {
+            continue;
+        }
+        let addr = s(&a, "address");
+        let ip = addr.split('/').next().unwrap_or("");
+        if ifs.contains(&s(&a, "interface")) {
+            st.wan.push(addr.to_string());
+        } else if Some(ip) != gw.as_deref() && !ip.is_empty() && s(&a, "dynamic") != "true" {
+            st.lan.push(ip.to_string());
         }
     }
     let cloud = call("GET", "/ip/cloud", c, None)?;

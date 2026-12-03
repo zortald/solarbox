@@ -77,7 +77,8 @@ const SB = (() => {
       setTimeout(() => (inp || w.querySelector('.mok')).focus(), 30);
     });
   }
-  const ask = (text, o = {}) => modal({ text, ok: o.ok || 'OK', danger: o.danger ?? DANGER.test(text) });
+  // With `extra` a third button: resolves 'extra' when it is pressed.
+  const ask = (text, o = {}) => modal({ text, ok: o.ok || 'OK', danger: o.danger ?? DANGER.test(text), extra: o.extra });
   const askText = (text, o = {}) => modal({ text, ok: o.ok || 'Войти', input: o.plain ? 'text' : true });
 
   // ---- toast ----
@@ -147,6 +148,8 @@ const SB = (() => {
   // ---- navigation ----
   function page(name, p) { pages[name] = p; }
   function go() {
+    // A device's pairing QR opens /#pair?h=…: handle it, then show «Доступ».
+    if (location.hash.startsWith('#pair')) { SB.pair?.(location.hash); return; }
     const name = (location.hash || '#flow').slice(1);
     const target = pages[name] ? name : 'flow';
     if (current && current !== target) pages[current]?.hide?.();
