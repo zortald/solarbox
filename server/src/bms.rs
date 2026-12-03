@@ -137,7 +137,7 @@ async fn board_state(st: &AppState) -> Value {
         .await
         .and_then(|v| v.as_str().and_then(|q| q.trim_start_matches('(').split_whitespace().nth(10).and_then(|x| x.parse::<f64>().ok())))
         .map(|cv| (cv / n * 10_000.0).round() / 10_000.0);
-    let num = |v: &Option<Value>| v.as_ref().and_then(|v| v.as_f64());
+    let num = |v: &Option<Value>| v.as_ref().and_then(as_num);
     let s100 = num(&vals[1]);
     let cal: Vec<Value> = CAL
         .iter()
@@ -222,9 +222,23 @@ pub async fn cells_chart(State(st): State<AppState>, Query(q): Query<CellsQ>) ->
     Json(json!({ "from": from, "to": to, "step": (to - from) as f64 / n as f64, "cells": series })).into_response()
 }
 
+/// A board value as a number: ESPHome gives `number` entities as JSON numbers
+/// or as strings ("314", "3.450"), depending on the version.
+fn as_num(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())).filter(|x| x.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_numbers_as_strings() {
+        assert_eq!(as_num(&json!("3.450")), Some(3.45));
+        assert_eq!(as_num(&json!(314)), Some(314.0));
+        assert_eq!(as_num(&json!("NA")), None);
+        assert_eq!(as_num(&json!(null)), None);
+    }
 
     #[test]
     fn cells_and_facts() {
