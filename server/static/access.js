@@ -5,7 +5,7 @@
 
 (() => {
   const { $, esc, api, toast, page, ask, askText } = SB;
-  let d = null;
+  let d = null, disp = [];
 
   const when = (t) => {
     const x = new Date(t * 1000), p = (n) => String(n).padStart(2, '0');
@@ -15,6 +15,7 @@
 
   async function load() {
     try { d = await api('/api/access'); } catch (e) { $('#access').innerHTML = `<div class="panel bad">${esc(e.message)}</div>`; return; }
+    try { disp = (await api('/api/displays')).displays; } catch (e) { disp = []; }
     render();
   }
 
@@ -54,6 +55,12 @@
         <p class="muted small">Совпадает — принимайте, это solarbox. Не совпадает — кто-то подменяет соединение, пароль не вводите. Отпечаток не меняется никогда, он же приходит в Telegram при открытии доступа.</p>
         <details><summary class="small">Для скриптов</summary><pre>SB_PIN=${esc(d.pin)}</pre></details>
       </div>
+      <div class="panel"><h2>Табло</h2>
+        <p class="small">Устройство, которое только показывает данные (планшет на стене со своей программой), получает отдельный ключ. Он открывает одну сводку <code>/api/display</code> и больше ничего: ни настроек, ни плат, ни роутера.</p>
+        ${disp.map((x) => `<div class="frow"><span>${esc(x.name)}<br><span class="muted small">создан ${when(x.created)}${x.seen ? ` · ${esc(x.ip)}` : ' · ещё не заходило'}</span></span><span class="muted small">${x.seen ? when(x.seen) : ''}</span><button class="btn xs danger" data-del="${esc(x.id)}">Отозвать</button></div>`).join('')}
+        <div class="row" style="margin-top:8px"><button class="btn" id="ac-disp">Добавить табло</button></div>
+        <div id="ac-disp-new"></div>
+      </div>
       <div class="panel"><h2>Кто вошёл</h2>
         ${d.sessions.sort((a, b) => b.seen - a.seen).map((x) => `<div class="frow"><span>${who(x.user)} · ${esc(x.browser)}<br><span class="muted small">${esc(x.ip)} · вход ${when(x.created)}</span></span><span class="muted small">${when(x.seen)}</span><span></span></div>`).join('')}
         <div class="row" style="margin-top:8px"><button class="btn" id="ac-all">Выйти везде</button></div>
@@ -67,6 +74,29 @@
     if ($('#ac-fix')) $('#ac-fix').onclick = () => change('open', null);
     if ($('#ac-close')) $('#ac-close').onclick = () => change('close', 'Закрыть доступ из интернета?');
     if ($('#ac-svc')) $('#ac-svc').onclick = () => change('service', null);
+    $('#access').querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => {
+      const x = disp.find((y) => y.id === b.dataset.del);
+      if (!(await ask(`Отозвать ключ табло «${x?.name}»? Оно перестанет получать данные.`, { ok: 'Отозвать', danger: true }))) return;
+      try { await api('/api/displays/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }); toast('Ключ отозван'); } catch (e) { toast(e.message, true); }
+      load();
+    }));
+    $('#ac-disp').onclick = async () => {
+      const name = await askText('Название табло (например, «Планшет на кухне»)', { ok: 'Создать', plain: true });
+      if (!name) return;
+      let r;
+      try { r = await api('/api/displays', { json: { name } }); } catch (e) { toast(e.message, true); return; }
+      await load();
+      const host = location.host;
+      $('#ac-disp-new').innerHTML = `<p class="small"><b>Ключ показан один раз</b> — сохраните его в программе табло. Потеряли — отзовите и создайте новый.</p>
+        <div class="frow"><code style="word-break:break-all">${esc(r.token)}</code><span></span><button class="btn xs" data-copy="${esc(r.token)}">Копировать</button></div>
+        <p class="small">Запрос (сертификат проверяется по его ключу, <code>--insecure</code> отключает только проверку подписи центра сертификации):</p>
+        <pre>curl --insecure --pinnedpubkey 'sha256//${esc(d.pin)}' \\
+  -H 'Authorization: Bearer ${esc(r.token)}' \\
+  https://${esc(host)}/api/display</pre>`;
+      $('#ac-disp-new').querySelectorAll('[data-copy]').forEach((b) => (b.onclick = async () => {
+        try { await navigator.clipboard.writeText(b.dataset.copy); toast('Скопировано'); } catch (e) { toast(b.dataset.copy); }
+      }));
+    };
     $('#ac-all').onclick = async () => {
       if (!(await ask('Закрыть все сессии на всех устройствах, включая эту?', { ok: 'Выйти везде', danger: true }))) return;
       try { await api('/api/logout-all', { method: 'POST' }); } catch (e) { /* login page anyway */ }

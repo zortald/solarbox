@@ -13,6 +13,7 @@ mod changes;
 mod config;
 mod db;
 mod discovery;
+mod displays;
 mod energy;
 mod money;
 mod files;
@@ -83,6 +84,8 @@ struct AppState {
     wizard: Arc<wizard::Store>,
     /// Boards in the router's USB (identify, first flash).
     usb: Arc<usb::Usb>,
+    /// Read-only tokens of wall displays.
+    displays: Arc<displays::Displays>,
 }
 
 #[derive(RustEmbed)]
@@ -145,6 +148,7 @@ async fn main() {
         discovery: Arc::new(discovery::Discovery::default()),
         wizard: Arc::new(wizard::Store::open(&data_dir)),
         usb: Arc::new(usb::Usb::default()),
+        displays: Arc::new(displays::Displays::open(&data_dir)),
     };
     {
         let c = db.lock().unwrap();
@@ -281,6 +285,9 @@ async fn main() {
         .route("/start", get(auth::start))
         .route("/api/logout-all", post(auth::logout_all))
         .route("/api/me", get(auth::me))
+        .route("/api/display", get(displays::api))
+        .route("/api/displays", get(displays::list).post(displays::add))
+        .route("/api/displays/:id", axum::routing::delete(displays::remove))
         .route("/api/access", get(access::get))
         .route("/api/access/open", post(access::open))
         .route("/api/access/close", post(access::close))

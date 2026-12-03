@@ -284,7 +284,7 @@ fn cookie(h: &HeaderMap) -> Option<String> {
     })
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -295,7 +295,7 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     b
 }
 
-fn random_hex(n: usize) -> String {
+pub(crate) fn random_hex(n: usize) -> String {
     random_bytes(n).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -305,7 +305,7 @@ pub fn random_password() -> String {
     random_bytes(16).iter().map(|b| A[*b as usize % A.len()] as char).collect()
 }
 
-fn sha256_hex(b: &[u8]) -> String {
+pub(crate) fn sha256_hex(b: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, b).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -332,6 +332,13 @@ pub async fn gate(State(st): State<AppState>, req: Request, next: Next) -> Respo
     let p = req.uri().path();
     if open_path(p) || st.auth.user(req.headers()).is_some() {
         return next.run(req).await;
+    }
+    // A wall display's read-only token opens its one endpoint and nothing else.
+    if p == "/api/display" {
+        let ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical().to_string()).unwrap_or_default();
+        if st.displays.check(req.headers(), &ip).is_some() {
+            return next.run(req).await;
+        }
     }
     if p.starts_with("/api/") {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false, "error": "нужно войти", "login": true }))).into_response();

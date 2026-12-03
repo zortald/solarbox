@@ -43,6 +43,44 @@ No external services, no Let's Encrypt, no extra passwords to remember.
 - Everything except `/api/ingest`, `/healthz` and the login page needs a
   session. No second factor.
 
+## Wall displays (read-only)
+
+A device that only shows the numbers (an old tablet with its own client, no
+browser) gets a display token instead of a login. Created and revoked on
+«Доступ» → «Табло»; shown once, kept only as SHA-256 in
+`/data/displays.json`, together with the last time and IP it was used.
+Creating and revoking go to Telegram like logins. The token opens exactly one
+endpoint, nothing else:
+
+```
+curl --insecure --pinnedpubkey 'sha256//<SB_PIN>' \
+  -H 'Authorization: Bearer <token>' https://<solarbox>/api/display
+```
+
+`GET /api/display` (≈300 bytes; a logged-in session may call it too) is meant
+for polling every few seconds — no SSE, so a sleeping client wakes only when
+it asks:
+
+```json
+{"ts":1796332173,
+ "inverter":{"age":3,"pv_w":300,"pv_v":120,"ac_out_w":900,"out_v":230,"load_pct":18,
+             "grid_v":228,"grid_hz":50,"batt_v":26.5,"temp":41},
+ "bms":{"age":7,"soc":76.4,"bms_w":100,"bms_v":26.6,"bms_a":3.8,"cap_ah":240,
+        "fcc_ah":314,"cell_delta":0.006,"t1":18,"t_mos":22},
+ "grid":{"up":true,"w_est":700,"outage_since":null},
+ "batt_w":100,
+ "today_kwh":{"pv":3.46,"load":5.1,"chg":1.2,"dis":0.4,"grid":2.2}}
+```
+
+- `inverter` / `bms` are `null` until the board has ever reported; `age` is
+  seconds since its last packet. A metric older than 5 min is left out, so a
+  missing key means "unknown", not zero.
+- `grid.up` is `null` without a grid voltage reading. `grid.w_est` is the
+  dashboard's balance estimate (load + battery − PV; the inverter has no grid
+  meter). `outage_since` is the start of the current outage (unix time).
+- `batt_w`: + charging, − discharging (BMS, else from the inverter's currents).
+- `today_kwh`: the server's integrated totals for the local day.
+
 ## Firewall
 
 The default MikroTik input chain drops everything not from the LAN list and

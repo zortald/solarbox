@@ -1,0 +1,302 @@
+//! Wall displays: read-only tokens for devices that only show the numbers (an
+//! old tablet with its own client, no browser). A token opens `GET
+//! /api/display` and nothing else; it is shown once when created, only its
+//! SHA-256 is kept (`displays.json` on the data volume). Created and revoked
+//! on the «Доступ» page by a logged-in user.
+
+use crate::{auth, now, AppState};
+use axum::{
+    extract::{ConnectInfo, Json, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf, sync::Mutex};
+
+/// `seen` is written to flash at most this often per display.
+const SEEN_SAVE: i64 = 3_600;
+/// Readings older than this are left out of the summary (the board is silent).
+const STALE_S: i64 = 300;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Display {
+    pub id: String,
+    pub name: String,
+    /// Hex SHA-256 of the token.
+    hash: String,
+    pub created: i64,
+    /// Last request with this token (0 = never).
+    #[serde(default)]
+    pub seen: i64,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(skip)]
+    saved_seen: i64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    displays: Vec<Display>,
+}
+
+pub struct Displays {
+    path: PathBuf,
+    list: Mutex<Vec<Display>>,
+}
+
+impl Displays {
+    pub fn open(dir: &std::path::Path) -> Self {
+        let path = dir.join("displays.json");
+        let mut list = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<File>(&s).ok())
+            .unwrap_or_default()
+            .displays;
+        for d in &mut list {
+            d.saved_seen = d.seen;
+        }
+        Displays { path, list: Mutex::new(list) }
+    }
+
+    fn save(&self, list: &[Display]) {
+        let tmp = self.path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(&File { displays: list.to_vec() }).unwrap();
+        if let Err(e) = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &self.path)) {
+            eprintln!("[displays] save: {e}");
+        }
+    }
+
+    /// New display; returns (id, token). The token is not kept.
+    pub fn add(&self, name: &str) -> (String, String) {
+        let token = auth::random_hex(16);
+        let id = auth::random_hex(4);
+        let mut list = self.list.lock().unwrap();
+        list.push(Display {
+            id: id.clone(),
+            name: name.to_string(),
+            hash: auth::sha256_hex(token.as_bytes()),
+            created: now(),
+            seen: 0,
+            ip: String::new(),
+            saved_seen: 0,
+        });
+        self.save(&list);
+        (id, token)
+    }
+
+    /// Revoke; returns the display's name.
+    pub fn remove(&self, id: &str) -> Option<String> {
+        let mut list = self.list.lock().unwrap();
+        let i = list.iter().position(|d| d.id == id)?;
+        let d = list.remove(i);
+        self.save(&list);
+        Some(d.name)
+    }
+
+    pub fn list(&self) -> Vec<Display> {
+        self.list.lock().unwrap().clone()
+    }
+
+    /// The display's name if `Authorization: Bearer <token>` is one of ours.
+    pub fn check(&self, h: &HeaderMap, ip: &str) -> Option<String> {
+        let tok = h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let hash = auth::sha256_hex(tok.as_bytes());
+        let t = now();
+        let mut list = self.list.lock().unwrap();
+        let d = list.iter_mut().find(|d| auth::ct_eq(d.hash.as_bytes(), hash.as_bytes()))?;
+        d.seen = t;
+        let name = d.name.clone();
+        let moved = d.ip != ip;
+        d.ip = ip.to_string();
+        if moved || t - d.saved_seen >= SEEN_SAVE {
+            d.saved_seen = t;
+            let snapshot = list.clone();
+            drop(list);
+            self.save(&snapshot);
+        }
+        Some(name)
+    }
+}
+
+// ---- summary ----------------------------------------------------------------
+
+/// Metrics passed through as they are, per device.
+const INVERTER: [&str; 9] = ["pv_w", "pv_v", "ac_out_w", "out_v", "load_pct", "grid_v", "grid_hz", "batt_v", "temp"];
+const BMS: [&str; 9] = ["soc", "bms_w", "bms_v", "bms_a", "cap_ah", "fcc_ah", "cell_delta", "t1", "t_mos"];
+
+/// Everything a wall display shows, in one small object. `rows` are
+/// (device, metric, value, ts) from the `latest` table; `today` is kWh per
+/// energy key; `outage_start` is the open outage, if any.
+pub fn summary(rows: &[(String, String, f64, i64)], today: &std::collections::HashMap<String, f64>, outage_start: Option<i64>, t: i64) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    let r1 = |x: f64, k: f64| (x * k).round() / k;
+    let get = |dev: &str, m: &str| rows.iter().find(|r| r.0 == dev && r.1 == m && t - r.3 <= STALE_S && r.2.is_finite()).map(|r| r.2);
+    let age = |dev: &str| rows.iter().filter(|r| r.0 == dev).map(|r| r.3).max().map(|ts| t - ts);
+    let pick = |dev: &str, keys: &[&str]| -> Option<Value> {
+        let a = age(dev)?;
+        let mut m = Map::new();
+        m.insert("age".into(), json!(a));
+        for k in keys {
+            if let Some(x) = get(dev, k) {
+                m.insert((*k).into(), json!(r1(x, 100.0)));
+            }
+        }
+        Some(Value::Object(m))
+    };
+    // Same balance as the dashboard: the inverter has no grid meter.
+    let pv = get("inverter", "pv_w").unwrap_or(0.0);
+    let load = get("inverter", "ac_out_w").unwrap_or(0.0);
+    let batt = get("bms", "bms_w").unwrap_or_else(|| {
+        let bv = get("inverter", "batt_v").unwrap_or(0.0);
+        bv * (get("inverter", "batt_chg_a").unwrap_or(0.0) - get("inverter", "batt_dis_a").unwrap_or(0.0))
+    });
+    let gv = get("inverter", "grid_v");
+    let up = gv.map(|v| v > 150.0);
+    let g = load + batt - pv;
+    let grid_w = if up == Some(true) && g > 40.0 { g.round() } else { 0.0 };
+    let mut energy = Map::new();
+    for k in crate::energy::KEYS {
+        energy.insert(k.into(), json!(r1(today.get(k).copied().unwrap_or(0.0), 100.0)));
+    }
+    json!({
+        "ts": t,
+        "inverter": pick("inverter", &INVERTER),
+        "bms": pick("bms", &BMS),
+        "grid": { "up": up, "w_est": grid_w, "outage_since": outage_start },
+        "batt_w": batt.round(),
+        "today_kwh": energy,
+    })
+}
+
+// ---- HTTP -------------------------------------------------------------------
+
+/// GET /api/display — with a display token (the gate lets it through) or a session.
+pub async fn api(State(st): State<AppState>) -> Response {
+    let rows = {
+        let c = st.db.lock().unwrap();
+        crate::db::catalog(&c)
+    };
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[display] {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+        }
+    };
+    let tz = st.config.get().timezone;
+    let t = now();
+    let today = {
+        let c = st.db.lock().unwrap();
+        crate::energy::day_totals(&c, &tz.day(t))
+    };
+    Json(summary(&rows, &today, st.outages.current_start(), t)).into_response()
+}
+
+pub async fn list(State(st): State<AppState>) -> Response {
+    let v: Vec<_> = st.displays.list().iter().map(|d| serde_json::json!({
+        "id": d.id, "name": d.name, "created": d.created, "seen": d.seen, "ip": d.ip,
+    })).collect();
+    Json(serde_json::json!({ "displays": v })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AddBody {
+    name: String,
+}
+
+pub async fn add(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Json(b): Json<AddBody>) -> Response {
+    let name: String = b.name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "нужно название" }))).into_response();
+    }
+    let (id, token) = st.displays.add(&name);
+    eprintln!("[displays] added «{name}» from {}", addr.ip().to_canonical());
+    crate::access::notify(&st, format!("📟 solarbox: создан доступ для табло «{name}» (только чтение)"));
+    Json(serde_json::json!({ "ok": true, "id": id, "token": token })).into_response()
+}
+
+pub async fn remove(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    match st.displays.remove(&id) {
+        Some(name) => {
+            eprintln!("[displays] removed «{name}»");
+            crate::access::notify(&st, format!("📟 solarbox: доступ табло «{name}» отозван"));
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "ok": false, "error": "нет такого табло" }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sb-disp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn bearer(t: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn token_roundtrip_revoke_and_restart() {
+        let d = tmp("rt");
+        let s = Displays::open(&d);
+        let (id, tok) = s.add("Кухня");
+        assert_eq!(s.check(&bearer(&tok), "10.0.0.7").as_deref(), Some("Кухня"));
+        assert!(s.check(&bearer("nope"), "10.0.0.7").is_none());
+        assert!(s.check(&HeaderMap::new(), "10.0.0.7").is_none());
+        assert!(!std::fs::read_to_string(d.join("displays.json")).unwrap().contains(&tok), "token stored in clear");
+        let s2 = Displays::open(&d);
+        assert_eq!(s2.check(&bearer(&tok), "10.0.0.7").as_deref(), Some("Кухня"), "kept across restart");
+        assert_eq!(s2.list()[0].ip, "10.0.0.7");
+        assert_eq!(s2.remove(&id).as_deref(), Some("Кухня"));
+        assert!(s2.check(&bearer(&tok), "10.0.0.7").is_none());
+        assert!(Displays::open(&d).list().is_empty());
+    }
+
+    fn row(d: &str, m: &str, v: f64, ts: i64) -> (String, String, f64, i64) {
+        (d.into(), m.into(), v, ts)
+    }
+
+    #[test]
+    fn summary_balance_and_staleness() {
+        let t = 10_000;
+        let rows = vec![
+            row("inverter", "pv_w", 300.0, t - 5),
+            row("inverter", "ac_out_w", 900.0, t - 5),
+            row("inverter", "grid_v", 228.0, t - 5),
+            row("inverter", "temp", 41.0, t - 4000), // stale: left out
+            row("bms", "soc", 76.4, t - 10),
+            row("bms", "bms_w", 100.0, t - 10),
+            row("other", "x", 1.0, t),
+        ];
+        let today = HashMap::from([("pv".to_string(), 3.456)]);
+        let v = summary(&rows, &today, None, t);
+        assert_eq!(v["grid"]["up"], true);
+        assert_eq!(v["grid"]["w_est"], 700.0); // 900 + 100 − 300
+        assert_eq!(v["inverter"]["pv_w"], 300.0);
+        assert_eq!(v["inverter"]["age"], 5);
+        assert!(v["inverter"].get("temp").is_none());
+        assert_eq!(v["bms"]["soc"], 76.4);
+        assert_eq!(v["today_kwh"]["pv"], 3.46);
+        assert_eq!(v["today_kwh"]["grid"], 0.0);
+        assert!(v.get("other").is_none());
+    }
+
+    #[test]
+    fn summary_without_boards() {
+        let v = summary(&[], &HashMap::new(), Some(123), 1000);
+        assert!(v["inverter"].is_null() && v["bms"].is_null());
+        assert!(v["grid"]["up"].is_null());
+        assert_eq!(v["grid"]["outage_since"], 123);
+    }
+}
