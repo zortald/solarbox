@@ -194,20 +194,57 @@ pub struct EntityQ {
     path: String,
 }
 
-/// Read one entity's current state from the board (state domains only).
-pub async fn entity(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<EntityQ>) -> Response {
-    let Some(b) = find(&st, &name) else { return err(StatusCode::NOT_FOUND, "no such board") };
-    let b = &b;
-    let Some((domain, ent)) = q.path.split_once('/') else {
-        return err(StatusCode::BAD_REQUEST, "path must be domain/name");
+/// Why a read or an action on a board failed.
+pub enum Fail {
+    NotFound(String),
+    BadRequest(String),
+    Forbidden(String),
+    Board(String),
+}
+
+impl Fail {
+    pub fn text(&self) -> &str {
+        match self {
+            Fail::NotFound(s) | Fail::BadRequest(s) | Fail::Forbidden(s) | Fail::Board(s) => s,
+        }
+    }
+    fn response(self) -> Response {
+        match self {
+            Fail::NotFound(s) => err(StatusCode::NOT_FOUND, s),
+            Fail::BadRequest(s) => err(StatusCode::BAD_REQUEST, s),
+            Fail::Forbidden(s) => err(StatusCode::FORBIDDEN, s),
+            Fail::Board(s) => err(StatusCode::BAD_GATEWAY, s),
+        }
+    }
+}
+
+/// One entity's state as the board's web API gives it (state domains only).
+pub async fn read(st: &AppState, board: &str, path: &str) -> Result<String, Fail> {
+    let Some(b) = find(st, board) else { return Err(Fail::NotFound("no such board".into())) };
+    let Some((domain, ent)) = path.split_once('/') else {
+        return Err(Fail::BadRequest("path must be domain/name".into()));
     };
     if !st.config.get().read_domains.iter().any(|d| d == domain) {
-        return err(StatusCode::FORBIDDEN, format!("reading {domain} is not allowed"));
+        return Err(Fail::Forbidden(format!("reading {domain} is not allowed")));
     }
-    match http(b, "GET", &format!("/{domain}/{}", pct(ent))).await {
-        Ok((200, body)) => ([("content-type", "application/json")], body).into_response(),
-        Ok((code, _)) => err(StatusCode::BAD_GATEWAY, format!("board answered HTTP {code}")),
-        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    match http(&b, "GET", &format!("/{domain}/{}", pct(ent))).await {
+        Ok((200, body)) => Ok(body),
+        Ok((code, _)) => Err(Fail::Board(format!("board answered HTTP {code}"))),
+        Err(e) => Err(Fail::Board(e)),
+    }
+}
+
+/// The `value` of one entity, if the board answers.
+pub async fn value(st: &AppState, board: &str, path: &str) -> Option<serde_json::Value> {
+    let body = read(st, board, path).await.ok()?;
+    serde_json::from_str::<serde_json::Value>(&body).ok()?.get("value").cloned()
+}
+
+/// Read one entity's current state from the board (state domains only).
+pub async fn entity(State(st): State<AppState>, Path(name): Path<String>, Query(q): Query<EntityQ>) -> Response {
+    match read(&st, &name, &q.path).await {
+        Ok(body) => ([("content-type", "application/json")], body).into_response(),
+        Err(f) => f.response(),
     }
 }
 
@@ -230,27 +267,35 @@ pub async fn action(
     if !is_admin(&st, &headers) {
         return admin_denied(&st);
     }
-    let Some(b) = find(&st, &name) else { return err(StatusCode::NOT_FOUND, "no such board") };
-    let b = &b;
-    let Some((domain, ent)) = a.path.split_once('/') else {
-        return err(StatusCode::BAD_REQUEST, "path must be domain/name");
+    match act(&st, &name, &a.path, &a.action, a.value.as_deref()).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(f) => f.response(),
+    }
+}
+
+/// Change something on a board (whitelisted per domain); every change goes
+/// to Telegram as made from the dashboard. The caller checks who may do it.
+pub async fn act(st: &AppState, name: &str, path: &str, action: &str, value: Option<&str>) -> Result<(), Fail> {
+    let Some(b) = find(st, name) else { return Err(Fail::NotFound("no such board".into())) };
+    let Some((domain, ent)) = path.split_once('/') else {
+        return Err(Fail::BadRequest("path must be domain/name".into()));
     };
-    if !st.config.get().allows(&name, domain, ent, &a.action, a.value.as_deref()) {
-        return err(StatusCode::FORBIDDEN, format!("{} on {} is not allowed", a.action, a.path));
+    if !st.config.get().allows(name, domain, ent, action, value) {
+        return Err(Fail::Forbidden(format!("{action} on {path} is not allowed")));
     }
-    let mut path = format!("/{domain}/{}/{}", pct(ent), a.action);
-    if let Some(v) = &a.value {
-        path.push_str(&format!("?value={}", pct(v)));
+    let mut url = format!("/{domain}/{}/{action}", pct(ent));
+    if let Some(v) = value {
+        url.push_str(&format!("?value={}", pct(v)));
     }
-    eprintln!("[control] {name}: POST {path}");
-    match http(b, "POST", &path).await {
+    eprintln!("[control] {name}: POST {url}");
+    match http(&b, "POST", &url).await {
         Ok((code, _)) if code < 300 => {
-            let text = crate::changes::describe_action(&st, &name, domain, ent, &a.action, a.value.as_deref());
-            crate::changes::notify(&st, text, crate::changes::By::Dashboard);
-            Json(serde_json::json!({ "ok": true })).into_response()
+            let text = crate::changes::describe_action(st, name, domain, ent, action, value);
+            crate::changes::notify(st, text, crate::changes::By::Dashboard);
+            Ok(())
         }
-        Ok((code, body)) => err(StatusCode::BAD_GATEWAY, format!("board answered HTTP {code}: {}", body.trim())),
-        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+        Ok((code, body)) => Err(Fail::Board(format!("board answered HTTP {code}: {}", body.trim()))),
+        Err(e) => Err(Fail::Board(e)),
     }
 }
 

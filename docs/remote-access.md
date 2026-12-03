@@ -144,3 +144,23 @@ password, which is used once and forgotten.
 
 - Setup wizard step «открыть доступ из интернета?».
 - DNS-01 certificate on an own domain, for access behind CGNAT.
+
+## Inverter API (`/api/inverter`)
+
+The PI30 knowledge (QPIRI/QFLAG fields, command encoding, ranges) lives on the
+server; the web page and native clients only render what it describes.
+
+- `GET /api/inverter` → `ok` (board answers), `mode` (letter), `mode_text`,
+  `mode_kind` (`grid`/`batt`/`bad`/""), `output_priority`
+  (`utility`/`solar`/`battery`/null), `output_options` `[[value, text]…]`,
+  `settings` `[{id, label, value, text, options:[[v,t]…]} | {id, label, value,
+  text, min, max, step, unit}]` (empty until QPIRI is read), `flags` `[{id,
+  label, on}]`, `pv_power_balance`, `raw: {qpiri, qflag}`. Reads the board
+  (≈7 entity requests), so poll it every 15 s at most.
+- `POST /api/inverter {"id": …, "value": "…"}`: `id` is a setting id
+  (`pcp`, `pgr`, `pbt`, `much`, `mch`, `pbcv`, `pbdv`, `psdv`, `pcvv`,
+  `pbft`, `freq`), `output_priority`, `pv_power_balance` or `flag_<letter>`
+  (value `on`/`off`). The server validates, sends, and answers only when the
+  inverter reports the new value (up to ≈18 s per command): `{ok: true,
+  state}` or `{ok: false, error}`; 409 while another change is running.
+  Every change goes to Telegram like any dashboard change.

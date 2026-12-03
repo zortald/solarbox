@@ -17,6 +17,7 @@ mod displays;
 mod energy;
 mod money;
 mod files;
+mod inverter;
 mod ota;
 mod outages;
 mod router;
@@ -282,6 +283,7 @@ async fn main() {
         .route("/start", get(auth::start))
         .route("/api/logout-all", post(auth::logout_all))
         .route("/api/me", get(auth::me))
+        .route("/api/inverter", get(inverter::get).post(inverter::set))
         .route("/api/display", get(displays::api))
         .route("/api/display/chart", get(displays::chart))
         .route("/api/displays", get(displays::list).post(displays::add))
