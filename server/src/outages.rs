@@ -166,7 +166,7 @@ pub fn import(conn: &Connection, items: &[(i64, i64)]) -> rusqlite::Result<usize
 pub struct Q {
     from: Option<i64>,
     to: Option<i64>,
-    /// Local midnight from the browser (the container has no timezone data).
+    /// Local midnight; default: from the configured time zone.
     midnight: Option<i64>,
 }
 
@@ -175,7 +175,8 @@ pub async fn list(State(st): State<AppState>, Query(q): Query<Q>) -> Response {
     let now = crate::now();
     let to = q.to.unwrap_or(now);
     let from = q.from.unwrap_or(now - 30 * 86_400);
-    let midnight = q.midnight.unwrap_or(now - now.rem_euclid(86_400));
+    let tz = st.config.get().timezone;
+    let midnight = q.midnight.unwrap_or(now - tz.local(now).rem_euclid(86_400));
     let rows: Vec<(i64, Option<i64>, Option<f64>, Option<f64>)> = {
         let c = st.db.lock().unwrap();
         let mut stmt = match c.prepare(

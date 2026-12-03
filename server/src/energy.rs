@@ -273,14 +273,58 @@ pub fn backfill(conn: &Connection, tz: &Tz) -> rusqlite::Result<usize> {
 #[derive(Deserialize)]
 pub struct Q {
     days: Option<i64>,
+    /// First local day (YYYY-MM-DD) instead of `days`.
+    from: Option<String>,
+    /// Last local day, inclusive.
+    to: Option<String>,
+    /// "month": one row per month (YYYY-MM) instead of per day.
+    group: Option<String>,
 }
 
-/// Daily kWh for the last `days` local days (default 31), newest last.
+fn is_day(s: &str) -> bool {
+    s.len() == 10 && s.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+/// Day rows → month rows: kWh and money summed, peaks kept as extremes.
+fn by_month(days: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+    for d in days {
+        let Some(o) = d.as_object() else { continue };
+        let month = o.get("day").and_then(|v| v.as_str()).unwrap_or("").get(..7).unwrap_or("").to_string();
+        if out.last().and_then(|m| m.get("day")).and_then(|v| v.as_str()) != Some(month.as_str()) {
+            let mut m = serde_json::Map::new();
+            m.insert("day".into(), month.clone().into());
+            m.insert("days".into(), 0.into());
+            out.push(m);
+        }
+        let m = out.last_mut().unwrap();
+        m["days"] = (m["days"].as_i64().unwrap_or(0) + 1).into();
+        for (k, v) in o {
+            let Some(x) = v.as_f64() else { continue };
+            let prev = m.get(k).and_then(|p| p.as_f64());
+            let y = match (k.as_str(), prev) {
+                (_, None) => x,
+                ("pv_max" | "load_max" | "soc_max", Some(p)) => p.max(x),
+                ("soc_min", Some(p)) => p.min(x),
+                (_, Some(p)) => p + x,
+            };
+            m.insert(k.clone(), serde_json::json!((y * 100.0).round() / 100.0));
+        }
+    }
+    out.into_iter().map(serde_json::Value::Object).collect()
+}
+
+/// Daily kWh for the last `days` local days (default 31) or the days `from`..=`to`,
+/// newest last; `group=month` sums them per month.
 pub async fn api(State(st): State<AppState>, Query(q): Query<Q>) -> Response {
     let tz = st.config.get().timezone;
     let now = crate::now();
     let days = q.days.unwrap_or(31).clamp(1, 800);
-    let from_day = tz.day(now - (days - 1) * 86_400);
+    let from_day = match q.from.as_deref().filter(|d| is_day(d)) {
+        Some(d) => d.to_string(),
+        None => tz.day(now - (days - 1) * 86_400),
+    };
+    let to_day = q.to.as_deref().filter(|d| is_day(d)).map(String::from);
     let rows: rusqlite::Result<Vec<(String, String, f64)>> = {
         let c = st.db.lock().unwrap();
         c.prepare("SELECT day, key, wh FROM energy_daily WHERE day >= ?1 ORDER BY day")
@@ -358,7 +402,14 @@ pub async fn api(State(st): State<AppState>, Query(q): Query<Q>) -> Response {
             }
         }
     }
-    let items: Vec<_> = by.into_iter().map(|(day, mut m)| { m.insert("day".into(), day.into()); serde_json::Value::Object(m) }).collect();
+    let mut items: Vec<_> = by
+        .into_iter()
+        .filter(|(day, _)| to_day.as_ref().map_or(true, |t| day <= t))
+        .map(|(day, mut m)| { m.insert("day".into(), day.into()); serde_json::Value::Object(m) })
+        .collect();
+    if q.group.as_deref() == Some("month") {
+        items = by_month(items);
+    }
     Json(serde_json::json!({ "today": tz.day(now), "keys": KEYS, "days": items,
         "currency": money.currency, "tariffs": !money.tariffs.is_empty() })).into_response()
 }
@@ -370,6 +421,20 @@ mod tests {
 
     fn pk(dev: &str, k: &str, v: f64) -> (String, HashMap<String, f64>) {
         (dev.to_string(), HashMap::from([(k.to_string(), v)]))
+    }
+
+    #[test]
+    fn months() {
+        let d = |day: &str, pv: f64, soc_min: f64| serde_json::json!({ "day": day, "pv": pv, "soc_min": soc_min, "pv_max": pv * 100.0 });
+        let m = by_month(vec![d("2026-10-30", 1.0, 40.0), d("2026-10-31", 2.5, 30.0), d("2026-11-01", 4.0, 50.0)]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["day"], "2026-10");
+        assert_eq!(m[0]["days"], 2);
+        assert_eq!(m[0]["pv"], 3.5);
+        assert_eq!(m[0]["soc_min"], 30.0);
+        assert_eq!(m[0]["pv_max"], 250.0);
+        assert_eq!(m[1]["pv"], 4.0);
+        assert!(is_day("2026-11-01") && !is_day("2026-11") && !is_day("2026-1x-01"));
     }
 
     #[test]
