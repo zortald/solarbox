@@ -308,7 +308,17 @@ pub async fn set(State(st): State<AppState>, Json(b): Json<SetBody>) -> Response
     if BUSY.swap(true, Ordering::SeqCst) {
         return bad(StatusCode::CONFLICT, "предыдущая команда инвертору ещё выполняется");
     }
-    let res = async {
+    // Run detached: if the client goes away mid-wait (a phone on mobile data),
+    // axum drops this handler — the command sequence still finishes, and the
+    // guard frees BUSY whatever happens (drop, error or panic).
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    let task = tokio::spawn(async move {
+        let _release = Release;
         for (path, action, value) in &sends {
             boards::act(&st, BOARD, path, action, value.as_deref()).await.map_err(|f| f.text().to_string())?;
             for _ in 0..12 {
@@ -320,9 +330,8 @@ pub async fn set(State(st): State<AppState>, Json(b): Json<SetBody>) -> Response
             }
         }
         Err("инвертор не подтвердил новое значение".to_string())
-    }
-    .await;
-    BUSY.store(false, Ordering::SeqCst);
+    });
+    let res = task.await.unwrap_or_else(|_| Err("внутренняя ошибка при отправке команды".to_string()));
     match res {
         Ok(r) => Json(json!({ "ok": true, "state": state(&r) })).into_response(),
         Err(e) => bad(StatusCode::BAD_GATEWAY, e),
