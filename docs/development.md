@@ -38,7 +38,9 @@ Telegram and a setup wizard in progress. UI and all user-facing text are in
 
 Key server modules: `energy.rs` (per-packet integration → `energy_daily`,
 `energy_hourly`, `energy_ext` peaks), `money.rs` (tariffs, day/night),
-`outages.rs`, `automations.rs` (rules, journal, persisted state), `auth.rs`
+`outages.rs`, `eybond.rs` (inverter through its stock Eybond/SmartESS Wi-Fi
+stick: UDP `set>server` redirect + PI30 over the stick's TCP; config key
+`eybond`), `automations.rs` (rules, journal, persisted state), `auth.rs`
 (router-login sessions, emergency password), `tls.rs` (self-signed HTTPS on
 the same port as plain ingest), `router.rs` (RouterOS REST), `changes.rs`
 (every settings change → Telegram, optional), `telegram.rs`, `discovery.rs`

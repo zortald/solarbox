@@ -64,7 +64,30 @@ pub struct Config {
     /// Electricity tariffs for the cost counter.
     #[serde(default)]
     pub money: crate::money::Money,
+    /// The inverter read through its stock Eybond/SmartESS Wi-Fi stick
+    /// instead of a board (see `eybond.rs`). Absent = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eybond: Option<EybondCfg>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct EybondCfg {
+    /// The stick's LAN address, or the subnet's broadcast address.
+    pub stick: String,
+    /// TCP port we listen on and send the stick to.
+    #[serde(default = "d_ey_port")]
+    pub port: u16,
+    /// Address the stick should connect to, when it can't reach the one we
+    /// see ourselves from (a container behind NAT). Default: our own address
+    /// on the route to the stick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise: Option<String>,
+    /// Seconds between QPIGS polls.
+    #[serde(default = "d_ey_poll")]
+    pub poll: u64,
+}
+fn d_ey_port() -> u16 { 502 }
+fn d_ey_poll() -> u64 { 5 }
 
 fn d_read() -> Vec<String> {
     ["sensor", "binary_sensor", "text_sensor", "switch", "select", "number"].map(String::from).to_vec()
@@ -99,7 +122,7 @@ impl Config {
             .into_iter()
             .map(|b| BoardCfg { name: b.name, host: b.host, web_port: b.web_port, ota_port: b.ota_port, mac: None, ui: Default::default() })
             .collect();
-        Config { site_name: String::new(), boards, read_domains: d_read(), actions: d_actions(), ui: serde_json::json!({}), timezone: Default::default(), money: Default::default() }
+        Config { site_name: String::new(), boards, read_domains: d_read(), actions: d_actions(), ui: serde_json::json!({}), timezone: Default::default(), money: Default::default(), eybond: None }
     }
 
     pub fn board(&self, name: &str) -> Option<&BoardCfg> {

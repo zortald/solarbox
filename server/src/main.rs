@@ -16,6 +16,7 @@ mod db;
 mod discovery;
 mod displays;
 mod energy;
+mod eybond;
 mod money;
 mod files;
 mod inverter;
@@ -86,6 +87,8 @@ struct AppState {
     wizard: Arc<wizard::Store>,
     /// Boards in the router's USB (identify, first flash).
     usb: Arc<usb::Usb>,
+    /// The inverter through its stock Wi-Fi stick, when configured.
+    eybond: Arc<eybond::Live>,
 }
 
 #[derive(RustEmbed)]
@@ -148,6 +151,7 @@ async fn main() {
         discovery: Arc::new(discovery::Discovery::default()),
         wizard: Arc::new(wizard::Store::open(&data_dir)),
         usb: Arc::new(usb::Usb::default()),
+        eybond: Arc::new(eybond::Live::default()),
     };
     {
         let c = db.lock().unwrap();
@@ -181,6 +185,7 @@ async fn main() {
         eprintln!("[setup] first-run link (one use, 1 h): /start?t={}", state.auth.arm_setup());
     }
     telegram::spawn_bot(state.clone());
+    eybond::spawn(state.clone());
     access::spawn_watch(state.clone());
     {
         // Hold times / staleness need a clock even without new packets.
@@ -373,44 +378,8 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, Json(body): Json
                 st.discovery.note(&it.device, b, ts);
                 discovery::follow_ip(&st, b);
             }
-            match db::insert(&mut c, &it.device, ts, &it.metrics) {
-                Ok(n) => {
-                    stored += n;
-                    if it.device == "inverter" {
-                        if let Some(gv) = it.metrics.get("grid_v") {
-                            match st.outages.feed(&c, ts, *gv, st.autom.value("bms", "soc")) {
-                                Ok(Some(true)) => eprintln!("[outages] grid lost"),
-                                Ok(Some(false)) => eprintln!("[outages] grid back"),
-                                Ok(None) => {}
-                                Err(e) => eprintln!("[outages] {e}"),
-                            }
-                        }
-                    }
-                    // Nobody listening is fine (send only fails without receivers).
-                    let _ = st.bus.send(
-                        serde_json::json!({ "device": it.device, "ts": ts, "metrics": it.metrics }).to_string(),
-                    );
-                    let tz = st.config.get().timezone;
-                    let recs = st.energy.extremes(&it.device, ts, &it.metrics, &tz);
-                    if !recs.is_empty() {
-                        if let Err(e) = energy::store_ext(&c, &recs) {
-                            eprintln!("[energy] peaks: {e}");
-                        }
-                    }
-                    let deltas = st.energy.feed(&it.device, ts, &it.metrics, &tz);
-                    if !deltas.is_empty() {
-                        if let Err(e) = energy::store(&c, &deltas) {
-                            eprintln!("[energy] {e}");
-                        }
-                        let today = energy::day_totals(&c, &tz.day(now()));
-                        for k in energy::KEYS {
-                            st.autom.set_value("energy", &format!("{k}_today"), today.get(k).copied().unwrap_or(0.0), ts);
-                        }
-                    }
-                    for (rule, clear) in st.autom.on_packet(&it.device, ts, &it.metrics) {
-                        tokio::spawn(automations::execute(st.clone(), rule, clear));
-                    }
-                }
+            match store(&st, &mut c, &it.device, ts, &it.metrics) {
+                Ok(n) => stored += n,
                 Err(e) => {
                     eprintln!("[ingest] {e}");
                     return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
@@ -419,6 +388,45 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, Json(body): Json
         }
     }
     Json(serde_json::json!({ "ok": true, "stored": stored })).into_response()
+}
+
+/// One packet of readings, from a board or the Eybond stick: stored, then
+/// outages, live dashboards, energy, peaks and automations see it.
+pub(crate) fn store(st: &AppState, c: &mut Connection, device: &str, ts: i64, metrics: &HashMap<String, f64>) -> rusqlite::Result<usize> {
+    let n = db::insert(c, device, ts, metrics)?;
+    if device == "inverter" {
+        if let Some(gv) = metrics.get("grid_v") {
+            match st.outages.feed(c, ts, *gv, st.autom.value("bms", "soc")) {
+                Ok(Some(true)) => eprintln!("[outages] grid lost"),
+                Ok(Some(false)) => eprintln!("[outages] grid back"),
+                Ok(None) => {}
+                Err(e) => eprintln!("[outages] {e}"),
+            }
+        }
+    }
+    // Nobody listening is fine (send only fails without receivers).
+    let _ = st.bus.send(serde_json::json!({ "device": device, "ts": ts, "metrics": metrics }).to_string());
+    let tz = st.config.get().timezone;
+    let recs = st.energy.extremes(device, ts, metrics, &tz);
+    if !recs.is_empty() {
+        if let Err(e) = energy::store_ext(c, &recs) {
+            eprintln!("[energy] peaks: {e}");
+        }
+    }
+    let deltas = st.energy.feed(device, ts, metrics, &tz);
+    if !deltas.is_empty() {
+        if let Err(e) = energy::store(c, &deltas) {
+            eprintln!("[energy] {e}");
+        }
+        let today = energy::day_totals(c, &tz.day(now()));
+        for k in energy::KEYS {
+            st.autom.set_value("energy", &format!("{k}_today"), today.get(k).copied().unwrap_or(0.0), ts);
+        }
+    }
+    for (rule, clear) in st.autom.on_packet(device, ts, metrics) {
+        tokio::spawn(automations::execute(st.clone(), rule, clear));
+    }
+    Ok(n)
 }
 
 /// Force a compaction pass now (same work the background task does).

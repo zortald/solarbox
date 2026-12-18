@@ -5,7 +5,7 @@
 //! the inverter itself reports the new value. One place for the web page and
 //! native clients alike.
 
-use crate::{boards, AppState};
+use crate::{boards, eybond, AppState};
 use axum::{
     extract::{Json, State},
     http::StatusCode,
@@ -178,6 +178,9 @@ struct Raw {
 /// `brief`: only what the main page's «Режим работы» shows (mode, QPIRI,
 /// output priority) — the same five reads it always made.
 async fn read(st: &AppState, brief: bool) -> Raw {
+    if eybond::active(st) {
+        return from_stick(&st.eybond.snapshot());
+    }
     let s = |v: Option<Value>| v.and_then(|v| v.as_str().map(String::from));
     let b = |v: Option<Value>| v.and_then(|v| v.as_bool());
     let e = |p: String| async move { boards::value(st, BOARD, &p).await };
@@ -192,6 +195,18 @@ async fn read(st: &AppState, brief: bool) -> Raw {
         opt(format!("switch/{P}pv_power_balance")),
     );
     Raw { qpiri: s(qpiri), qflag: s(qflag), mode: s(mode), out: [b(o0), b(o1), b(o2)], pv_balance: b(pvb) }
+}
+
+/// The same picture from the stick's last QPIRI / QFLAG / QMOD. Output
+/// priority is QPIRI field 16 (0 utility, 1 solar, 2 SBU), as the board's
+/// switches show it; PV power balance isn't read this way.
+fn from_stick(s: &eybond::Snapshot) -> Raw {
+    let live = s.since.is_some();
+    let pick = |v: &Option<String>| if live { v.clone() } else { None };
+    let qpiri = pick(&s.qpiri);
+    let pop = qpiri.as_deref().map(fields).and_then(|q| q.get(16).and_then(|x| x.parse::<usize>().ok()));
+    let out = std::array::from_fn(|i| pop.map(|p| p == i));
+    Raw { qpiri, qflag: pick(&s.qflag), mode: pick(&s.mode), out, pv_balance: None }
 }
 
 fn state(r: &Raw) -> Value {
@@ -269,7 +284,7 @@ pub async fn set(State(st): State<AppState>, Json(b): Json<SetBody>) -> Response
     let (sends, check): (Vec<(String, &str, Option<String>)>, Check) = match b.id.as_str() {
         "output_priority" => {
             let Some(i) = OUT.iter().position(|o| o.0 == b.value) else { return bad(StatusCode::BAD_REQUEST, "output_priority: utility, solar или battery") };
-            (vec![(format!("switch/{P}{}", OUT[i].1), "turn_on", None)], Box::new(move |r: &Raw| r.out[i] == Some(true)))
+            (vec![(format!("switch/{P}{}", OUT[i].1), "turn_on", Some(format!("POP{i:02}")))], Box::new(move |r: &Raw| r.out[i] == Some(true)))
         }
         "pv_power_balance" => {
             let Some(x) = on(&b.value) else { return bad(StatusCode::BAD_REQUEST, "value: on или off") };
@@ -319,8 +334,24 @@ pub async fn set(State(st): State<AppState>, Json(b): Json<SetBody>) -> Response
     }
     let task = tokio::spawn(async move {
         let _release = Release;
+        let stick = eybond::active(&st);
         for (path, action, value) in &sends {
-            boards::act(&st, BOARD, path, action, value.as_deref()).await.map_err(|f| f.text().to_string())?;
+            if stick {
+                // Through the stick the PI30 command itself goes out; the
+                // switches' value slot carries it (POP0n for output priority).
+                let Some(cmd) = value.as_deref() else { return Err("через стик эта настройка недоступна".to_string()) };
+                if !cmd.starts_with("POP") && !st.config.get().allows(BOARD, "text", &format!("{P}command"), "set", Some(cmd)) {
+                    return Err(format!("команда {cmd} не разрешена"));
+                }
+                match eybond::command(&st, cmd).await? {
+                    a if a == "ACK" => {}
+                    a if a == "NAK" => continue, // another format may be the one this firmware takes
+                    a => return Err(format!("инвертор ответил «{a}»")),
+                }
+            } else {
+                let v = if *action == "set" { value.as_deref() } else { None };
+                boards::act(&st, BOARD, path, action, v).await.map_err(|f| f.text().to_string())?;
+            }
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 let r = read(&st, false).await;
