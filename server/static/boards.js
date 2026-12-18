@@ -66,6 +66,36 @@
     catch (e) { toast(e.message, true); }
   }
 
+  // JK BMS read over this machine's own Bluetooth, in turn.
+  let jk = [], jkAt = 0;
+  const jkCard = (b, i) => `<div class="board" id="bd-jk${i}">
+      <div class="bh"><b>Батарея ${esc(b.device)}</b><span class="muted">JK BMS по Bluetooth этой машины · ${esc(b.mac)}</span><span class="bst" data-st></span></div>
+      <div class="facts" data-facts></div>
+    </div>`;
+
+  function renderJk() {
+    jk.forEach((b, i) => {
+      const el = document.getElementById('bd-jk' + i); if (!el) return;
+      const s = b.status || {}, a = s.last ? Date.now() / 1000 - s.last : Infinity, ok = a < 120;
+      el.querySelector('[data-st]').innerHTML = `<span class="dot ${ok ? 'ok' : 'bad'}"></span>${ok ? 'данные идут' : s.last ? 'молчит' : 'ещё не прочитан'}`;
+      const rows = [
+        ['Последнее чтение', s.last ? ago(a) : '—'],
+        ['Чтение заняло', s.took_ms ? num(s.took_ms / 1000, 1) + ' с' : '—'],
+        ['Модель', [s.model, s.hw && 'hw ' + s.hw, s.fw && 'fw ' + s.fw].filter(Boolean).join(' · ') || '—'],
+        ['Сигнал', s.rssi != null ? s.rssi + ' дБм' : '—'],
+        ['Удачно / сбоев', `${s.ok || 0} / ${s.failed || 0}`],
+        ['Последний сбой', s.error ? `${ago(Date.now() / 1000 - s.error_at)}: ${s.error}` : 'не было'],
+      ];
+      el.querySelector('[data-facts]').innerHTML = rows.map(([k, t]) => `<div><span>${k}</span><b>${esc(t)}</b></div>`).join('');
+    });
+  }
+
+  async function loadJk() {
+    jkAt = Date.now();
+    try { jk = (await api('/api/jkble')).bms || []; } catch (e) { /* keep the last */ }
+    renderJk();
+  }
+
   async function loadStick() {
     stickAt = Date.now();
     try { const s = await api('/api/eybond'); stick = s.configured ? s : null; } catch (e) { /* keep the last */ }
@@ -95,6 +125,7 @@
 
   function render() {
     if (stick && Date.now() - stickAt > 3000) loadStick(); else renderStick();
+    if (jk.length && Date.now() - jkAt > 3000) loadJk(); else renderJk();
     for (const b of list) {
       const el = document.getElementById('bd-' + b.name); if (!el) continue;
       const a = age(b.name), up = v(b.name, 'uptime'), rssi = v(b.name, 'rssi'), x = extra[b.name] || {};
@@ -199,8 +230,9 @@
   async function load() {
     try { list = (await api('/api/boards')).boards; } catch (e) { list = []; }
     await loadStick();
-    $('#boards').innerHTML = (stick ? stickCard() : '') + (list.length ? list.map(card).join('')
-      : stick ? '' : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>') + searchPanel();
+    await loadJk();
+    $('#boards').innerHTML = (stick ? stickCard() : '') + jk.map(jkCard).join('') + (list.length ? list.map(card).join('')
+      : stick || jk.length ? '' : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>') + searchPanel();
     const sp = document.getElementById('stick-search');
     sp.querySelector('[data-find]').onclick = () => search(sp);
     sp.querySelector('[data-ask]').onclick = () => { const ip = sp.querySelector('[data-ip]').value.trim(); if (ip) search(sp, ip); else toast('Введите адрес стика', true); };

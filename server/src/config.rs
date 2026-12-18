@@ -68,6 +68,18 @@ pub struct Config {
     /// instead of a board (see `eybond.rs`). Absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eybond: Option<EybondCfg>,
+    /// JK BMS read over this machine's own Bluetooth (see `jkble.rs`), in turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jk_ble: Vec<JkBleCfg>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct JkBleCfg {
+    /// The BMS's Bluetooth address.
+    pub mac: String,
+    /// Device name for its readings; default "bms", "bms2", … by position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -127,7 +139,7 @@ impl Config {
             .into_iter()
             .map(|b| BoardCfg { name: b.name, host: b.host, web_port: b.web_port, ota_port: b.ota_port, mac: None, ui: Default::default() })
             .collect();
-        Config { site_name: String::new(), boards, read_domains: d_read(), actions: d_actions(), ui: serde_json::json!({}), timezone: Default::default(), money: Default::default(), eybond: None }
+        Config { site_name: String::new(), boards, read_domains: d_read(), actions: d_actions(), ui: serde_json::json!({}), timezone: Default::default(), money: Default::default(), eybond: None, jk_ble: Vec::new() }
     }
 
     pub fn board(&self, name: &str) -> Option<&BoardCfg> {

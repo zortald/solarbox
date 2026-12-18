@@ -40,7 +40,9 @@ Key server modules: `energy.rs` (per-packet integration → `energy_daily`,
 `energy_hourly`, `energy_ext` peaks), `money.rs` (tariffs, day/night),
 `outages.rs`, `eybond.rs` (inverter through its stock Eybond/SmartESS Wi-Fi
 stick: UDP `set>server` redirect + PI30 over the stick's TCP; config key
-`eybond`), `automations.rs` (rules, journal, persisted state), `auth.rs`
+`eybond`), `jkble.rs` (JK BMS over the host's own Bluetooth via BlueZ/D-Bus,
+read-only; one BMS held, several read in turn; config key `jk_ble`; built only
+where 64-bit atomics exist), `automations.rs` (rules, journal, persisted state), `auth.rs`
 (router-login sessions, emergency password), `tls.rs` (self-signed HTTPS on
 the same port as plain ingest), `router.rs` (RouterOS REST), `changes.rs`
 (every settings change → Telegram, optional), `telegram.rs`, `discovery.rs`

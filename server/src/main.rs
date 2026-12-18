@@ -17,6 +17,7 @@ mod discovery;
 mod displays;
 mod energy;
 mod eybond;
+mod jkble;
 mod money;
 mod files;
 mod inverter;
@@ -89,6 +90,8 @@ struct AppState {
     usb: Arc<usb::Usb>,
     /// The inverter through its stock Wi-Fi stick, when configured.
     eybond: Arc<eybond::Live>,
+    /// JK BMS over this machine's Bluetooth, when configured.
+    jkble: Arc<jkble::Live>,
 }
 
 #[derive(RustEmbed)]
@@ -152,6 +155,7 @@ async fn main() {
         wizard: Arc::new(wizard::Store::open(&data_dir)),
         usb: Arc::new(usb::Usb::default()),
         eybond: Arc::new(eybond::Live::default()),
+        jkble: Arc::new(jkble::Live::default()),
     };
     {
         let c = db.lock().unwrap();
@@ -186,6 +190,7 @@ async fn main() {
     }
     telegram::spawn_bot(state.clone());
     eybond::spawn(state.clone());
+    jkble::spawn(state.clone());
     access::spawn_watch(state.clone());
     {
         // Hold times / staleness need a clock even without new packets.
@@ -266,6 +271,7 @@ async fn main() {
         .route("/api/eybond", get(eybond::api))
         .route("/api/eybond/search", post(eybond::search))
         .route("/api/eybond/use", post(eybond::use_stick))
+        .route("/api/jkble", get(jkble::api))
         .route("/api/discovered", get(discovery::api))
         .route("/api/usb", get(usb::list))
         .route("/api/usb/identify", post(usb::identify_api))
