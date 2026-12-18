@@ -264,6 +264,8 @@ async fn main() {
         .route("/api/compact", post(compact_now))
         .route("/api/boards", get(boards::list))
         .route("/api/eybond", get(eybond::api))
+        .route("/api/eybond/search", post(eybond::search))
+        .route("/api/eybond/use", post(eybond::use_stick))
         .route("/api/discovered", get(discovery::api))
         .route("/api/usb", get(usb::list))
         .route("/api/usb/identify", post(usb::identify_api))

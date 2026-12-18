@@ -86,6 +86,11 @@ pub struct EybondCfg {
     #[serde(default = "d_ey_poll")]
     pub poll: f64,
 }
+impl EybondCfg {
+    pub fn new(stick: &str) -> Self {
+        EybondCfg { stick: stick.to_string(), port: d_ey_port(), advertise: None, poll: d_ey_poll() }
+    }
+}
 fn d_ey_port() -> u16 { 502 }
 fn d_ey_poll() -> f64 { 1.0 }
 

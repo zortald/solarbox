@@ -18,9 +18,15 @@
 //! the inverter page.
 
 use crate::{config::EybondCfg, now, AppState};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
@@ -54,6 +60,8 @@ pub struct Live {
     cmd: Mutex<Option<mpsc::Sender<Cmd>>>,
     /// Bumped by every new connection; an older session sees it and leaves.
     generation: AtomicU64,
+    /// Sticks that connected but aren't ours (found by a search): ip → (serial, when).
+    seen: Mutex<HashMap<String, (Option<String>, i64)>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -71,6 +79,8 @@ pub struct Snapshot {
     pub last: Option<i64>,
     /// Last answer to the redirect datagram, or why it failed.
     pub redirect: Option<String>,
+    /// The stick's own serial (from its keepalive answer).
+    pub stick_serial: Option<String>,
     /// Connections since Solarbox started, and why the last one ended.
     pub connects: u32,
     pub dropped: Option<(i64, String)>,
@@ -116,6 +126,7 @@ pub async fn api(axum::extract::State(st): axum::extract::State<AppState>) -> ax
         "model": s.model,
         "serial": s.serial,
         "redirect": s.redirect,
+        "stick_serial": s.stick_serial,
         "connects": s.connects,
         "dropped": s.dropped.map(|(t, why)| serde_json::json!({ "ts": t, "why": why })),
     }))
@@ -210,6 +221,11 @@ async fn listen_loop(st: AppState) {
         loop {
             tokio::select! {
                 a = l.accept() => match a {
+                    Ok((sock, peer)) if !ours(&c, peer.ip()) => {
+                        // Another stick (a search reached it): note who it is, let it go.
+                        let s = st.clone();
+                        tokio::spawn(async move { identify(s, sock, peer).await });
+                    }
                     Ok((sock, peer)) => {
                         let gen = st.eybond.generation.fetch_add(1, Ordering::SeqCst) + 1;
                         let s = st.clone();
@@ -310,7 +326,11 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u64) {
 }
 
 async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u64) -> String {
-    let _ = c.request(&timesync(now())).await;
+    if let Ok(p) = c.request(&timesync(now())).await {
+        if let Some(s) = stick_serial(&p) {
+            st.eybond.update(|x| x.stick_serial = Some(s));
+        }
+    }
     for cmd in ["QMN", "QID"] {
         if let Ok(t) = c.pi30(cmd).await {
             st.eybond.update(|s| if cmd == "QMN" { s.model = Some(t) } else { s.serial = Some(t) });
@@ -421,6 +441,179 @@ async fn rated(st: &AppState, c: &mut Conn) -> Result<(), String> {
         s.qflag = Some(format!("({f}"));
     });
     Ok(())
+}
+
+// ---- search ---------------------------------------------------------------
+
+/// Is this the stick we were set up for? A broadcast "stick" takes any.
+fn ours(c: &EybondCfg, ip: IpAddr) -> bool {
+    match c.stick.parse::<Ipv4Addr>() {
+        Ok(a) if a.octets()[3] != 255 => ip.to_canonical() == IpAddr::V4(a),
+        _ => true,
+    }
+}
+
+/// `FF 01 <serial ASCII>` — the stick's keepalive answer.
+fn stick_serial(p: &[u8]) -> Option<String> {
+    let s: String = p.get(2..)?.iter().map(|b| *b as char).filter(|c| c.is_ascii_alphanumeric()).collect();
+    (p.get(..2) == Some(&[0xFF, 0x01]) && !s.is_empty()).then_some(s)
+}
+
+/// A stick that isn't ours connected: ask its serial, then hang up — with
+/// nobody to talk to it goes back to its cloud.
+async fn identify(st: AppState, sock: TcpStream, peer: SocketAddr) {
+    let mut c = Conn { sock, buf: Vec::new(), id: 0x30 };
+    let serial = timeout(Duration::from_secs(4), c.request(&timesync(now()))).await.ok().and_then(|r| r.ok()).and_then(|p| stick_serial(&p));
+    eprintln!("[eybond] another stick {} ({}) — not ours, let go", peer.ip(), serial.as_deref().unwrap_or("?"));
+    st.eybond.seen.lock().unwrap().insert(peer.ip().to_canonical().to_string(), (serial, now()));
+}
+
+/// Directly attached private IPv4 subnets from `/proc/net/route`: (network, prefix).
+fn subnets(table: &str) -> Vec<(Ipv4Addr, u32)> {
+    let mut out: Vec<(Ipv4Addr, u32)> = Vec::new();
+    for l in table.lines().skip(1) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 8 || f[2] != "00000000" || f[1] == "00000000" {
+            continue;
+        }
+        let (Ok(d), Ok(m)) = (u32::from_str_radix(f[1], 16), u32::from_str_radix(f[7], 16)) else { continue };
+        let net = Ipv4Addr::from(d.to_le_bytes());
+        let prefix = u32::from_le_bytes(m.to_le_bytes()).swap_bytes().count_ones();
+        if net.is_private() && (22..=30).contains(&prefix) && !out.contains(&(net, prefix)) {
+            out.push((net, prefix));
+        }
+    }
+    out
+}
+
+/// Every host and the broadcast address of a subnet.
+fn hosts(net: Ipv4Addr, prefix: u32) -> Vec<Ipv4Addr> {
+    let base = u32::from(net);
+    let size = 1u32 << (32 - prefix);
+    (1..size).map(|i| Ipv4Addr::from(base + i)).collect()
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct SearchBody {
+    /// Ask only this address (the stick is in another network).
+    #[serde(default)]
+    ip: Option<String>,
+}
+
+/// POST /api/eybond/search — who answers `set>server`. The datagram names
+/// us, so the stick we already use notices nothing; another stick connects
+/// for a moment, tells its serial and is let go.
+pub async fn search(State(st): State<AppState>, axum::Json(b): axum::Json<SearchBody>) -> Response {
+    let targets: Vec<Ipv4Addr> = match b.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ip) => match ip.parse() {
+            Ok(a) => vec![a],
+            Err(_) => return (StatusCode::BAD_REQUEST, axum::Json(json!({ "ok": false, "error": "нужен IPv4-адрес, например 192.168.0.100" }))).into_response(),
+        },
+        None => std::fs::read_to_string("/proc/net/route").map(|t| subnets(&t)).unwrap_or_default().into_iter().flat_map(|(n, p)| hosts(n, p)).collect(),
+    };
+    if targets.is_empty() {
+        return axum::Json(json!({ "ok": true, "found": [], "asked": 0, "note": "не вижу своей локальной сети — введите адрес стика вручную" })).into_response();
+    }
+    let cfg = st.config.get().eybond.clone();
+    // Without a stick set up nobody listens: a temporary listener for the search.
+    let (port, temp) = match &cfg {
+        Some(c) => (c.port, None),
+        None => match TcpListener::bind("0.0.0.0:0").await {
+            Ok(l) => (l.local_addr().map(|a| a.port()).unwrap_or(0), Some(l)),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        },
+    };
+    let started = now();
+    let until = Instant::now() + Duration::from_secs(7);
+    if let Some(l) = temp {
+        let s = st.clone();
+        tokio::spawn(async move {
+            while let Ok(Ok((sock, peer))) = tokio::time::timeout_at(until, l.accept()).await {
+                let s2 = s.clone();
+                tokio::spawn(async move { identify(s2, sock, peer).await });
+            }
+        });
+    }
+    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    };
+    let _ = sock.set_broadcast(true);
+    let mut me_for: HashMap<u32, String> = HashMap::new();
+    for t in &targets {
+        // our address as the stick's network sees it (by route to it)
+        let key = u32::from(*t) & 0xFFFF_FF00;
+        let me = match me_for.get(&key) {
+            Some(m) => m.clone(),
+            None => {
+                let m = match &cfg.as_ref().and_then(|c| c.advertise.clone()) {
+                    Some(a) => a.clone(),
+                    None => {
+                        let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok();
+                        probe.and_then(|p| p.connect((*t, UDP_PORT)).ok().and(p.local_addr().ok())).map(|a| a.ip().to_string()).unwrap_or_default()
+                    }
+                };
+                me_for.insert(key, m.clone());
+                m
+            }
+        };
+        if me.is_empty() {
+            continue;
+        }
+        let _ = sock.send_to(redirect_datagram(&me, port).as_bytes(), (*t, UDP_PORT)).await;
+    }
+    let mut replies: Vec<(String, String)> = Vec::new();
+    let answers_until = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; 256];
+    while let Ok(Ok((n, from))) = tokio::time::timeout_at(answers_until, sock.recv_from(&mut buf)).await {
+        let text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        let ip = from.ip().to_canonical().to_string();
+        if text.starts_with("rsp>server") && !replies.iter().any(|r| r.0 == ip) {
+            replies.push((ip, text));
+        }
+    }
+    // a found stick needs a moment to connect and tell its serial
+    if !replies.is_empty() {
+        tokio::time::sleep_until(until).await;
+    }
+    let snap = st.eybond.snapshot();
+    let seen = st.eybond.seen.lock().unwrap().clone();
+    let current = cfg.as_ref().map(|c| c.stick.clone());
+    let found: Vec<_> = replies
+        .iter()
+        .map(|(ip, reply)| {
+            let mine = current.as_deref() == Some(ip.as_str());
+            let serial = if mine { snap.stick_serial.clone() } else { seen.get(ip).filter(|s| s.1 >= started).and_then(|s| s.0.clone()) };
+            json!({ "ip": ip, "reply": reply, "serial": serial, "current": mine })
+        })
+        .collect();
+    eprintln!("[eybond] search: asked {} address(es), {} stick(s) answered", targets.len(), found.len());
+    axum::Json(json!({ "ok": true, "found": found, "asked": targets.len() })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct UseBody {
+    stick: String,
+}
+
+/// POST /api/eybond/use {stick} — read the inverter through this stick.
+pub async fn use_stick(State(st): State<AppState>, axum::Json(b): axum::Json<UseBody>) -> Response {
+    let ip = b.stick.trim().to_string();
+    if ip.parse::<Ipv4Addr>().is_err() {
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({ "ok": false, "error": "нужен IPv4-адрес стика" }))).into_response();
+    }
+    let r = st.config.update(|c| {
+        let mut e = c.eybond.clone().unwrap_or_else(|| EybondCfg::new(&ip));
+        e.stick = ip.clone();
+        c.eybond = Some(e);
+    });
+    match r {
+        Ok(()) => {
+            eprintln!("[eybond] stick set to {ip}");
+            axum::Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 // ---- wire format ----------------------------------------------------------
@@ -617,6 +810,23 @@ mod tests {
         let (id, p) = take_frame(&mut buf).unwrap();
         assert_eq!(id, 0x82);
         assert_eq!(pi30_text(&p).unwrap(), "B");
+    }
+
+    #[test]
+    fn subnets_from_route_table() {
+        let t = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+enx0\t00000000\t0100A8C0\t0003\t0\t0\t1024\t00000000\t0\t0\t0\n\
+enx0\t0000A8C0\t00000000\t0001\t0\t0\t1024\t00FFFFFF\t0\t0\t0\n\
+wlan0\t0000A8C0\t00000000\t0001\t0\t0\t2048\t00FFFFFF\t0\t0\t0\n\
+ts0\t00004064\t00000000\t0001\t0\t0\t0\t0000C0FF\t0\t0\t0\n";
+        assert_eq!(subnets(t), vec![("192.168.0.0".parse().unwrap(), 24)]);
+        let h = hosts("192.168.0.0".parse().unwrap(), 24);
+        assert_eq!((h.len(), h[0], h[254]), (255, "192.168.0.1".parse().unwrap(), "192.168.0.255".parse().unwrap()));
+        assert_eq!(stick_serial(&hex("ff 01 51 30 30 34 35")), Some("Q0045".into()));
+        let c = EybondCfg::new("192.168.0.100");
+        assert!(ours(&c, "192.168.0.100".parse().unwrap()));
+        assert!(!ours(&c, "192.168.0.101".parse().unwrap()));
+        assert!(ours(&EybondCfg::new("192.168.0.255"), "192.168.0.7".parse().unwrap()));
     }
 
     #[test]

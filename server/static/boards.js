@@ -22,11 +22,48 @@
       ['Связь держится', s.since ? dur(Date.now() / 1000 - s.since) : '—'],
       ['Подключений', String(s.connects)],
       ['Инвертор', [s.model, s.serial].filter(Boolean).join(' · ') || '—'],
+      ['Серийник стика', s.stick_serial || '—'],
       ['Адрес стика', s.stick_ip || s.stick],
       ['Ответ на перенаправление', s.redirect || '—'],
       ['Последний обрыв', s.dropped ? `${ago(Date.now() / 1000 - s.dropped.ts)}: ${s.dropped.why}` : 'не было'],
     ];
     el.querySelector('[data-facts]').innerHTML = rows.map(([k, t]) => `<div><span>${k}</span><b>${esc(t)}</b></div>`).join('');
+  }
+
+  // Search: who on the LAN answers the stick's redirect command.
+  const searchPanel = () => `<div class="board" id="stick-search">
+      <div class="bh"><b>Поиск Wi-Fi-стика инвертора</b><span class="muted">Eybond / SmartESS</span></div>
+      <p class="muted small">Solarbox спрашивает все адреса своей сети. Стик, которым он уже пользуется, ничего не заметит; другой на пару секунд подключится, назовёт серийник и вернётся в облако.</p>
+      <div class="bact">
+        <button class="btn on adm" data-find>Найти стик</button>
+        <input class="field" data-ip placeholder="или адрес: 192.168.0.100" inputmode="decimal">
+        <button class="btn adm" data-ask>Проверить адрес</button>
+      </div>
+      <div data-res></div>
+    </div>`;
+
+  async function search(el, ip) {
+    if (!requireAdmin()) return;
+    const res = el.querySelector('[data-res]');
+    el.querySelectorAll('button').forEach((b) => (b.disabled = true));
+    res.innerHTML = `<p class="small">${ip ? 'Спрашиваю ' + esc(ip) : 'Ищу по всей сети'}… ≈10 с</p>`;
+    try {
+      const r = await api('/api/eybond/search', { json: ip ? { ip } : {} });
+      res.innerHTML = r.found.length ? r.found.map((f) => `<div class="frow">
+          <span><b>${esc(f.ip)}</b> <span class="muted small">${esc(f.serial || 'серийник не назвал')} · ${esc(f.reply)}</span></span><span></span>
+          ${f.current ? '<span class="small ok">используется</span>' : `<button class="btn xs on" data-use="${esc(f.ip)}">Использовать</button>`}
+        </div>`).join('')
+        : `<p class="small bad">${esc(r.note || `Никто не ответил (спрошено адресов: ${r.asked}).`)} Стик должен быть в той же сети; если точка доступа режет широковещательные пакеты — введите его адрес.</p>`;
+      res.querySelectorAll('[data-use]').forEach((b) => (b.onclick = () => use(b.dataset.use)));
+    } catch (e) { res.innerHTML = `<p class="small bad">${esc(e.message)}</p>`; }
+    el.querySelectorAll('button').forEach((b) => (b.disabled = false));
+  }
+
+  async function use(ip) {
+    if (!requireAdmin()) return;
+    if (!(await SB.ask(`Читать инвертор через стик ${ip}?\n\nПока Solarbox держит стик, приложение SmartESS у хозяина показывает «offline».`, { ok: 'Использовать', danger: false }))) return;
+    try { await api('/api/eybond/use', { json: { stick: ip } }); toast('Готово: стик подключится в течение ≈20 с'); built = false; load(); }
+    catch (e) { toast(e.message, true); }
   }
 
   async function loadStick() {
@@ -163,7 +200,10 @@
     try { list = (await api('/api/boards')).boards; } catch (e) { list = []; }
     await loadStick();
     $('#boards').innerHTML = (stick ? stickCard() : '') + (list.length ? list.map(card).join('')
-      : stick ? '' : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>');
+      : stick ? '' : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>') + searchPanel();
+    const sp = document.getElementById('stick-search');
+    sp.querySelector('[data-find]').onclick = () => search(sp);
+    sp.querySelector('[data-ask]').onclick = () => { const ip = sp.querySelector('[data-ip]').value.trim(); if (ip) search(sp, ip); else toast('Введите адрес стика', true); };
     for (const b of list) {
       const el = document.getElementById('bd-' + b.name);
       el.querySelector('[data-ping]').onclick = () => probe(b.name);
