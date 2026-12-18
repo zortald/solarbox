@@ -221,7 +221,7 @@ async fn listen_loop(st: AppState) {
         loop {
             tokio::select! {
                 a = l.accept() => match a {
-                    Ok((sock, peer)) if !ours(&c, peer.ip()) => {
+                    Ok((sock, peer)) if !st.config.get().eybond.as_ref().is_some_and(|now| ours(now, peer.ip())) => {
                         // Another stick (a search reached it): note who it is, let it go.
                         let s = st.clone();
                         tokio::spawn(async move { identify(s, sock, peer).await });
