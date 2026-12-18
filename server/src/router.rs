@@ -10,10 +10,17 @@ use std::time::Duration;
 pub fn base() -> Option<String> {
     if let Ok(u) = std::env::var("SOLARBOX_ROUTER") {
         let u = u.trim().trim_end_matches('/').to_string();
-        return (!u.is_empty()).then_some(u);
+        return (!u.is_empty() && u != "none").then_some(u);
     }
     let gw = std::fs::read_to_string("/proc/net/route").ok().and_then(|s| default_gateway(&s))?;
     Some(format!("http://{gw}"))
+}
+
+/// Is there a MikroTik to talk to? `SOLARBOX_ROUTER=none` = Solarbox runs on
+/// its own machine (a mini PC, a TV box): no router login, no port forward
+/// from here; the only password is Solarbox's own.
+pub fn present() -> bool {
+    base().is_some()
 }
 
 /// Default gateway from `/proc/net/route` (destination 0, gateway in
@@ -133,6 +140,14 @@ pub fn own_ip() -> Option<std::net::IpAddr> {
     let host = b.split("://").nth(1)?.split(['/', ':']).next()?.to_string();
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect((host.as_str(), 80)).ok()?;
+    sock.local_addr().ok().map(|a| a.ip())
+}
+
+/// Our address on the LAN, by the default route (for a machine that isn't the router).
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let gw = std::fs::read_to_string("/proc/net/route").ok().and_then(|s| default_gateway(&s))?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect((gw, 80)).ok()?;
     sock.local_addr().ok().map(|a| a.ip())
 }
 

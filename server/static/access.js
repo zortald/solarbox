@@ -11,13 +11,19 @@
     const x = new Date(t * 1000), p = (n) => String(n).padStart(2, '0');
     return `${p(x.getDate())}.${p(x.getMonth() + 1)} ${p(x.getHours())}:${p(x.getMinutes())}`;
   };
-  const who = (u) => u ? esc(u) : '<span class="muted">аварийный пароль</span>';
+  const who = (u) => u ? esc(u) : `<span class="muted">${d?.standalone ? 'пароль solarbox' : 'аварийный пароль'}</span>`;
 
   async function load() {
     try { d = await api('/api/access'); } catch (e) { $('#access').innerHTML = `<div class="panel bad">${esc(e.message)}</div>`; return; }
     try { disp = (await api('/api/displays')).displays; } catch (e) { disp = []; }
     render();
   }
+
+  // Not on a MikroTik: no port forward from here.
+  const standalone = () => `<div class="panel"><h2>Доступ из интернета</h2>
+      <p>solarbox работает не на роутере MikroTik${d.own_ip ? `, а на отдельной машине <code>${esc(d.own_ip)}</code>` : ''}, поэтому открыть доступ отсюда нельзя.</p>
+      <p class="muted small">В локальной сети: <code>https://${esc(d.own_ip || 'адрес-машины')}:${esc(location.port || '443')}</code>. Снаружи — через VPN или проброс порта на вашем роутере.</p>
+    </div>`;
 
   function render() {
     const s = d.status, port = s?.open_port;
@@ -32,7 +38,7 @@
     else if (s.grey) state = `<p><span class="dot bad"></span><b>Невозможен</b></p><p class="small">У роутера нет белого адреса (WAN: ${esc(s.wan.join(', '))}): провайдер или роутер выше по сети делает NAT, и проброс отсюда не сработает. Попросите у провайдера белый IP или заходите через MikroTik Back To Home.</p>`;
     else state = `<p><span class="dot"></span><b>Закрыт</b>${s.public_ip ? ` — внешний адрес ${esc(s.public_ip)}` : ''}</p>`;
 
-    $('#access').innerHTML = `
+    $('#access').innerHTML = (d.standalone ? standalone() : `
       <div class="panel"><h2>Доступ из интернета</h2>${state}
         <div class="row">
           ${s && !port && !s.grey ? '<button class="btn on" id="ac-open">Открыть доступ</button>' : ''}
@@ -49,7 +55,7 @@
           <div><span>IP Cloud</span><b class="small">${s.ddns_enabled ? esc(s.ddns_name || 'включён') : 'выключен'}</b></div>
           <div><span>Роутер в сети</span><b class="small">${esc(s.lan?.join(', ') || '—')}</b></div>
           <div><span>Внутренняя связь</span><b class="small muted">solarbox ${esc(d.own_ip || '—')}<br>роутер ${esc((d.router || '—').replace(/^https?:\/\//, ''))}</b></div></div>` : ''}
-      </div>
+      </div>`) + `
       <div class="panel"><h2>Сертификат</h2>
         <p class="small">Сертификат solarbox самоподписанный, поэтому браузер на новом устройстве предупредит «соединение не защищено». Перед тем как согласиться, откройте в браузере сведения о сертификате и сверьте отпечаток SHA-256 с этим:</p>
         <pre>${esc(d.fingerprint.slice(0, 47))}\n${esc(d.fingerprint.slice(48))}</pre>
@@ -65,7 +71,7 @@
       <div class="panel"><h2>Кто вошёл</h2>
         ${d.sessions.sort((a, b) => b.seen - a.seen).map((x) => `<div class="frow"><span>${who(x.user)} · ${esc(x.browser)}<br><span class="muted small">${esc(x.ip)} · вход ${when(x.created)}</span></span><span class="muted small">${when(x.seen)}</span><span></span></div>`).join('')}
         <div class="row" style="margin-top:8px"><button class="btn" id="ac-all">Выйти везде</button></div>
-        <p class="muted small">Сессия живёт 30 дней с последнего захода. Раз в сутки solarbox проверяет, что пользователь ещё есть на роутере и не отключён, иначе закрывает его сессии.</p>
+        <p class="muted small">Сессия живёт 30 дней с последнего захода.${d.standalone ? '' : ' Раз в сутки solarbox проверяет, что пользователь ещё есть на роутере и не отключён, иначе закрывает его сессии.'}</p>
       </div>`;
 
     $('#access').querySelectorAll('[data-copy]').forEach((b) => (b.onclick = async () => {

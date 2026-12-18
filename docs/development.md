@@ -59,6 +59,9 @@ the same port as plain ingest), `router.rs` (RouterOS REST), `changes.rs`
 - UI only, live without restart: `SB_ADMIN=… ./deploy/push-ui.sh file.js …`
   (`SB_ADMIN` = the emergency password; scripts talk https with `SB_PIN` from
   `deploy/local.env`, printed by the script when missing).
+- Not on a MikroTik (a mini PC, a TV box): run the static binary as a
+  service with `SOLARBOX_ROUTER=none`. Login is then Solarbox's own password
+  only (`admin-password` in the data dir), «Доступ» doesn't touch any router.
 - Firmware compile check (local only):
   `container run --rm -m 4G -v <dir>:/config ghcr.io/esphome/esphome compile jk-ble.yaml`
   (site-built configs also need their `secrets.yaml`).

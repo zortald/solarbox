@@ -210,7 +210,9 @@ fn bad(code: StatusCode, e: impl Into<String>) -> Response {
 /// GET /api/wizard — state, draft, and whether the wizard should open by itself.
 pub async fn get(State(st): State<AppState>) -> Json<Value> {
     let s = st.wizard.get();
-    let auto = s.state == "new" && st.config.get().boards.is_empty();
+    // An inverter read through its Wi-Fi stick is a working site already.
+    let cfg = st.config.get();
+    let auto = s.state == "new" && cfg.boards.is_empty() && cfg.eybond.is_none();
     Json(json!({ "state": s.state, "draft": s.draft, "auto": auto }))
 }
 

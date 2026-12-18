@@ -173,7 +173,7 @@ impl Auth {
         if wait > 0 {
             return Err((LoginErr::Pause(wait), 0));
         }
-        let ok = if user.is_empty() {
+        let ok = if user.is_empty() || !router::present() {
             Ok(ct_eq(pw.as_bytes(), self.emergency.as_bytes()))
         } else {
             match router::login(user, pw) {
@@ -371,7 +371,8 @@ fn set_cookie(v: &str, max_age: i64) -> (header::HeaderName, String) {
 pub async fn login(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, h: HeaderMap, Json(b): Json<LoginBody>) -> Response {
     let ip = addr.ip().to_canonical();
     let ua = h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let user = b.user.trim().to_string();
+    // Without a router there is no router user: only Solarbox's own password.
+    let user = if router::present() { b.user.trim().to_string() } else { String::new() };
     let pw_router = (!user.is_empty()).then(|| b.password.clone());
     let (a, u, pw, ua2) = (st.auth.clone(), user.clone(), b.password, ua.clone());
     let res = match tokio::task::spawn_blocking(move || a.login(&u, &pw, ip, &ua2)).await {
@@ -380,7 +381,7 @@ pub async fn login(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<So
     };
     match res {
         Ok(token) => {
-            let who = if user.is_empty() { "аварийный пароль".to_string() } else { user.clone() };
+            let who = if !user.is_empty() { user.clone() } else if router::present() { "аварийный пароль".to_string() } else { "пароль solarbox".to_string() };
             eprintln!("[auth] login {who} from {ip}");
             crate::access::notify(&st, format!("🔑 Вход в solarbox: {who}\nIP {ip}, {}", browser(&ua)));
             // A router login is the moment to make the read-only service user.
@@ -393,7 +394,7 @@ pub async fn login(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<So
         Err((e, fails)) => {
             let (code, msg) = match e {
                 LoginErr::Pause(s) => (StatusCode::TOO_MANY_REQUESTS, format!("слишком много попыток, подождите {s} с")),
-                LoginErr::Wrong => (StatusCode::UNAUTHORIZED, "неверный логин или пароль".to_string()),
+                LoginErr::Wrong => (StatusCode::UNAUTHORIZED, if router::present() { "неверный логин или пароль" } else { "неверный пароль" }.to_string()),
                 LoginErr::Router(e) => (StatusCode::BAD_GATEWAY, e),
             };
             if fails > 0 {
@@ -405,6 +406,11 @@ pub async fn login(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<So
             (code, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response()
         }
     }
+}
+
+/// GET /api/login — what the login page should ask for.
+pub async fn login_info() -> Response {
+    Json(serde_json::json!({ "router": router::present() })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -446,7 +452,7 @@ pub async fn me(State(st): State<AppState>, h: HeaderMap) -> Response {
     let list: Vec<_> = st.auth.list().iter().map(|s| serde_json::json!({
         "user": s.user, "created": s.created, "seen": s.seen, "ip": s.ip, "browser": browser(&s.ua),
     })).collect();
-    Json(serde_json::json!({ "user": me, "sessions": list, "pin": st.tls.pin })).into_response()
+    Json(serde_json::json!({ "user": me, "sessions": list, "pin": st.tls.pin, "router": router::present() })).into_response()
 }
 
 #[cfg(test)]

@@ -174,6 +174,16 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 /// Everything the «Доступ» page shows.
 pub async fn get(State(st): State<AppState>, h: HeaderMap) -> Response {
     let me = st.auth.user(&h).unwrap_or_default();
+    let sessions: Vec<_> = st.auth.list().iter().map(|s| serde_json::json!({
+        "user": s.user, "created": s.created, "seen": s.seen, "ip": s.ip, "browser": auth::browser(&s.ua),
+    })).collect();
+    if !router::present() {
+        // Not on a MikroTik: nothing to open from here, the rest is the same.
+        return Json(serde_json::json!({
+            "user": me, "router": null, "standalone": true, "own_ip": router::lan_ip().map(|i| i.to_string()),
+            "fingerprint": st.tls.fingerprint, "pin": st.tls.pin, "sessions": sessions,
+        })).into_response();
+    }
     let svc = st.access.service();
     let reach = tokio::task::spawn_blocking(router::reachable).await.unwrap_or_else(|e| Err(e.to_string()));
     let status = match (svc, reach) {
@@ -192,9 +202,6 @@ pub async fn get(State(st): State<AppState>, h: HeaderMap) -> Response {
     let saved = st.access.saved.lock().unwrap().clone();
     let port = saved.port.unwrap_or(0);
     let own = router::own_ip().map(|i| i.to_string());
-    let sessions: Vec<_> = st.auth.list().iter().map(|s| serde_json::json!({
-        "user": s.user, "created": s.created, "seen": s.seen, "ip": s.ip, "browser": auth::browser(&s.ua),
-    })).collect();
     let mut v = serde_json::json!({
         "user": me,
         "router": router::base(),
@@ -236,6 +243,9 @@ pub struct Confirm {
 }
 
 fn cred(st: &AppState, h: &HeaderMap, b: Confirm) -> Result<router::Cred, Response> {
+    if !router::present() {
+        return Err(err(StatusCode::CONFLICT, "solarbox стоит не на роутере MikroTik — менять тут нечего"));
+    }
     let user = if b.user.trim().is_empty() { st.auth.user(h).unwrap_or_default() } else { b.user.trim().to_string() };
     if user.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "введите логин роутера"));

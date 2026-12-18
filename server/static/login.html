@@ -22,11 +22,11 @@
   <main>
     <form class="panel login" id="f">
       <h1>solarbox</h1>
-      <label>Логин роутера<input id="user" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
-      <label>Пароль<input id="pw" type="password" autocomplete="current-password" required></label>
+      <label id="user-l">Логин роутера<input id="user" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      <label><span id="pw-l">Пароль</span><input id="pw" type="password" autocomplete="current-password" required></label>
       <button class="btn on" id="go">Войти</button>
       <div class="small bad" id="err"></div>
-      <p class="muted small">Логин и пароль — те же, что у роутера MikroTik. Если роутер не отвечает, оставьте логин пустым и введите аварийный пароль.</p>
+      <p class="muted small" id="hint">Логин и пароль — те же, что у роутера MikroTik. Если роутер не отвечает, оставьте логин пустым и введите аварийный пароль.</p>
     </form>
   </main>
   <script>
@@ -37,7 +37,7 @@
       err.textContent = ''; go.disabled = true;
       try {
         const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user: document.getElementById('user').value, password: document.getElementById('pw').value }) });
+          body: JSON.stringify({ user: document.getElementById('user')?.value || '', password: document.getElementById('pw').value }) });
         const d = await r.json().catch(() => ({}));
         if (r.ok) { location.href = '/' + location.hash; return; }
         err.textContent = d.error || 'HTTP ' + r.status;
@@ -45,6 +45,14 @@
       go.disabled = false;
     };
     document.getElementById('user').focus();
+    // Not on a MikroTik: only Solarbox's own password, no router login.
+    fetch('/api/login').then((r) => r.json()).then((d) => {
+      if (d.router !== false) return;
+      document.getElementById('user-l').remove();
+      document.getElementById('pw-l').textContent = 'Пароль solarbox';
+      document.getElementById('hint').textContent = 'Пароль создаётся при установке: файл admin-password в папке данных solarbox.';
+      document.getElementById('pw').focus();
+    }).catch(() => {});
   </script>
 </body>
 </html>

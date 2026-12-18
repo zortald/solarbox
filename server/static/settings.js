@@ -19,15 +19,17 @@
     let s;
     try { s = await api('/api/system'); } catch (e) { $('#set-res').innerHTML = '<div class="empty">Сервер недоступен</div>'; return; }
     const p = s.process, h = s.host, st = s.storage;
+    // On a MikroTik /proc shows the router; on its own machine — that machine.
+    const host = s.router === false ? 'системы' : 'роутера', proc = s.router === false ? 'solarbox' : 'контейнера';
     const used = h.mem_total_kb && h.mem_avail_kb ? h.mem_total_kb - h.mem_avail_kb : undefined;
     $('#set-res').innerHTML = facts([
-      ['ОЗУ контейнера', KBm(p.rss_kb), `<small>пик ${KBm(p.rss_peak_kb)}${h.mem_total_kb ? ' · ' + ((p.rss_kb / h.mem_total_kb) * 100).toFixed(2) + '% от роутера' : ''}</small>`],
-      ['ЦП контейнера', pct(p.cpu_pct), '<small>от одного ядра, за 5 с</small>'],
+      ['ОЗУ ' + proc, KBm(p.rss_kb), `<small>пик ${KBm(p.rss_peak_kb)}${h.mem_total_kb ? ' · ' + ((p.rss_kb / h.mem_total_kb) * 100).toFixed(2) + '% от ' + host : ''}</small>`],
+      ['ЦП ' + proc, pct(p.cpu_pct), '<small>от одного ядра, за 5 с</small>'],
       ['Флеш: база', MB(st.db_bytes + st.wal_bytes), `<small>файл ${MB(st.db_bytes)} + WAL ${MB(st.wal_bytes)}</small>`],
       ['Флеш: программа', MB(p.binary_bytes), `<small>правки интерфейса ${MB(st.ui_override_bytes)} · конфиг ${MB(st.config_bytes)}</small>`],
-      ['ОЗУ роутера', used !== undefined ? KBm(used) + ' / ' + KBm(h.mem_total_kb) : '—', bar(used, h.mem_total_kb)],
-      ['ЦП роутера', pct(h.cpu_pct), `<small>${h.cores || '?'} ядра · load ${h.load1 ?? '—'}</small>`],
-      ['Флеш роутера', st.fs_total ? MB(st.fs_total - st.fs_free) + ' / ' + MB(st.fs_total) : '—', bar(st.fs_total - st.fs_free, st.fs_total) + `<small>свободно ${MB(st.fs_free)}</small>`],
+      ['ОЗУ ' + host, used !== undefined ? KBm(used) + ' / ' + KBm(h.mem_total_kb) : '—', bar(used, h.mem_total_kb)],
+      ['ЦП ' + host, pct(h.cpu_pct), `<small>${h.cores || '?'} ядра · load ${h.load1 ?? '—'}</small>`],
+      [s.router === false ? 'Диск системы' : 'Флеш роутера', st.fs_total ? MB(st.fs_total - st.fs_free) + ' / ' + MB(st.fs_total) : '—', bar(st.fs_total - st.fs_free, st.fs_total) + `<small>свободно ${MB(st.fs_free)}</small>`],
       ['Сервер работает', dur(s.uptime_s), `<small>версия ${esc(s.version)}</small>`],
     ]);
     const d = s.db, pol = s.storage_policy;

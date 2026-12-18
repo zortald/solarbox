@@ -113,6 +113,7 @@ pub async fn system(State(st): State<AppState>) -> Response {
 
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "router": crate::router::present(),
         "uptime_s": st.sys.started.elapsed().as_secs(),
         "process": {
             "rss_kb": kb("/proc/self/status", "VmRSS:"),

@@ -181,7 +181,7 @@ async fn main() {
     state.autom.attach_db(db.clone());
     // A fresh Solarbox: a one-time link for whoever just installed it (the
     // installer reads it from the router's log).
-    if state.wizard.get().state == "new" && state.config.get().boards.is_empty() {
+    if state.wizard.get().state == "new" && state.config.get().boards.is_empty() && state.config.get().eybond.is_none() {
         eprintln!("[setup] first-run link (one use, 1 h): /start?t={}", state.auth.arm_setup());
     }
     telegram::spawn_bot(state.clone());
@@ -284,7 +284,7 @@ async fn main() {
             post(boards::flash).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/api/admin/check", post(boards::admin_check))
-        .route("/api/login", post(auth::login))
+        .route("/api/login", get(auth::login_info).post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/start", get(auth::start))
         .route("/api/logout-all", post(auth::logout_all))
