@@ -28,7 +28,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
         Mutex,
     },
     time::Duration,
@@ -59,7 +59,7 @@ pub struct Live {
     snap: Mutex<Snapshot>,
     cmd: Mutex<Option<mpsc::Sender<Cmd>>>,
     /// Bumped by every new connection; an older session sees it and leaves.
-    generation: AtomicU64,
+    generation: AtomicU32,
     /// Sticks that connected but aren't ours (found by a search): ip → (serial, when).
     seen: Mutex<HashMap<String, (Option<String>, i64)>>,
 }
@@ -302,7 +302,7 @@ fn trace() -> bool {
     *T.get_or_init(|| std::env::var("SOLARBOX_EYBOND_TRACE").is_ok_and(|v| v == "1"))
 }
 
-async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u64) {
+async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u32) {
     let _ = sock.set_nodelay(true);
     eprintln!("[eybond] stick connected from {peer}");
     let (tx, mut rx) = mpsc::channel::<Cmd>(4);
@@ -325,7 +325,7 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u64) {
     }
 }
 
-async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u64) -> String {
+async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32) -> String {
     if let Ok(p) = c.request(&timesync(now())).await {
         if let Some(s) = stick_serial(&p) {
             st.eybond.update(|x| x.stick_serial = Some(s));
