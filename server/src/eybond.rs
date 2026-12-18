@@ -41,6 +41,9 @@ const REDIRECT_EVERY: Duration = Duration::from_secs(20);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 const KEEPALIVE_EVERY: i64 = 30;
 const RATED_EVERY: i64 = 300;
+const WARN_EVERY: i64 = 30;
+/// QMOD costs ≈0.4 s on the stick, QPIGS ≈0.86 s: the mode is asked less often.
+const MODE_EVERY: i64 = 5;
 
 type Cmd = (String, oneshot::Sender<Result<String, String>>);
 
@@ -228,8 +231,19 @@ impl Conn {
 
     /// A PI30 command → the inverter's answer text (without "(" and CRC).
     async fn pi30(&mut self, cmd: &str) -> Result<String, String> {
-        pi30_text(&self.request(&pi30_payload(cmd)).await?)
+        let t = Instant::now();
+        let r = self.request(&pi30_payload(cmd)).await;
+        if trace() {
+            eprintln!("[eybond] {cmd}: {} ms", t.elapsed().as_millis());
+        }
+        pi30_text(&r?)
     }
+}
+
+/// `SOLARBOX_EYBOND_TRACE=1`: log how long every command takes.
+fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("SOLARBOX_EYBOND_TRACE").is_ok_and(|v| v == "1"))
 }
 
 async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u64) {
@@ -262,12 +276,23 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u64
     }
     let mut keepalive = now();
     let mut last_rated = now();
+    let mut last_warn = 0;
+    let mut last_mode = 0;
     loop {
+        let started = Instant::now();
         if st.eybond.generation.load(Ordering::SeqCst) != gen {
             return "пришло новое соединение".into();
         }
-        let poll = st.config.get().eybond.as_ref().map_or(5, |x| x.poll.clamp(2, 300));
-        if let Err(e) = poll_once(st, c).await {
+        let poll = st.config.get().eybond.as_ref().map_or(1.0, |x| x.poll.clamp(0.5, 300.0));
+        let warn = now() - last_warn >= WARN_EVERY;
+        if warn {
+            last_warn = now();
+        }
+        let mode = now() - last_mode >= MODE_EVERY;
+        if mode {
+            last_mode = now();
+        }
+        if let Err(e) = poll_once(st, c, mode, warn).await {
             return e;
         }
         if now() - last_rated >= RATED_EVERY {
@@ -282,8 +307,9 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u64
             }
             keepalive = now();
         }
-        // Commands are answered as they come; otherwise wait for the next poll.
-        let until = Instant::now() + Duration::from_secs(poll);
+        // Commands are answered as they come; otherwise wait for the next
+        // poll, counted from the start of this one.
+        let until = started + Duration::from_secs_f64(poll);
         loop {
             tokio::select! {
                 m = rx.recv() => {
@@ -310,7 +336,8 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u64
     }
 }
 
-async fn poll_once(st: &AppState, c: &mut Conn) -> Result<(), String> {
+/// QPIGS (readings) every poll; QMOD (mode) and QPIWS (warnings) when asked.
+async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Result<(), String> {
     let g = c.pi30("QPIGS").await?;
     let ts = now();
     match qpigs_metrics(&g) {
@@ -323,12 +350,14 @@ async fn poll_once(st: &AppState, c: &mut Conn) -> Result<(), String> {
         }
         None => eprintln!("[eybond] odd QPIGS answer: {g}"),
     }
-    let mode = c.pi30("QMOD").await?;
-    let warn = c.pi30("QPIWS").await?;
-    st.eybond.update(|s| {
-        s.mode = Some(mode);
-        s.qpiws = Some(warn);
-    });
+    if mode {
+        let m = c.pi30("QMOD").await?;
+        st.eybond.update(|s| s.mode = Some(m));
+    }
+    if warn {
+        let w = c.pi30("QPIWS").await?;
+        st.eybond.update(|s| s.qpiws = Some(w));
+    }
     Ok(())
 }
 

@@ -82,12 +82,12 @@ pub struct EybondCfg {
     /// on the route to the stick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise: Option<String>,
-    /// Seconds between QPIGS polls.
+    /// Seconds from one QPIGS poll to the next (fractions allowed).
     #[serde(default = "d_ey_poll")]
-    pub poll: u64,
+    pub poll: f64,
 }
 fn d_ey_port() -> u16 { 502 }
-fn d_ey_poll() -> u64 { 5 }
+fn d_ey_poll() -> f64 { 1.0 }
 
 fn d_read() -> Vec<String> {
     ["sensor", "binary_sensor", "text_sensor", "switch", "select", "number"].map(String::from).to_vec()
