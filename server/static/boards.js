@@ -3,7 +3,37 @@
 
 (() => {
   const { $, esc, BOARDS, v, age, ago, dur, num, api, entity, act, toast, requireAdmin, page } = SB;
-  let list = [], extra = {}, built = false, flashing = false;
+  let list = [], extra = {}, built = false, flashing = false, stick = null, stickAt = 0;
+
+  // The inverter read through its stock Wi-Fi stick: no board, its own card.
+  const stickCard = () => `<div class="board" id="bd-stick">
+      <div class="bh"><b>Инвертор</b><span class="muted">Wi-Fi-стик Eybond / SmartESS · ${esc(stick.stick)}</span><span class="bst" data-st></span></div>
+      <div class="facts" data-facts></div>
+      <p class="muted small">Solarbox раз в 20 с просит стик подключаться к нему вместо облака и сам опрашивает инвертор. Пока так, приложение SmartESS показывает «offline»; остановится Solarbox — стик сам вернётся в облако.</p>
+    </div>`;
+
+  function renderStick() {
+    const el = document.getElementById('bd-stick'); if (!el || !stick) return;
+    const s = stick, a = s.last ? Date.now() / 1000 - s.last : Infinity, ok = s.connected && a < 15;
+    el.querySelector('[data-st]').innerHTML = `<span class="dot ${ok ? 'ok' : 'bad'}"></span>${ok ? 'данные идут' : s.connected ? 'подключён, но молчит' : 'не подключён'}`;
+    const rows = [
+      ['Последний пакет', s.last ? ago(a) : '—'],
+      ['Обновление', s.interval ? 'раз в ' + num(s.interval, 1) + ' с' : '—'],
+      ['Связь держится', s.since ? dur(Date.now() / 1000 - s.since) : '—'],
+      ['Подключений', String(s.connects)],
+      ['Инвертор', [s.model, s.serial].filter(Boolean).join(' · ') || '—'],
+      ['Адрес стика', s.stick_ip || s.stick],
+      ['Ответ на перенаправление', s.redirect || '—'],
+      ['Последний обрыв', s.dropped ? `${ago(Date.now() / 1000 - s.dropped.ts)}: ${s.dropped.why}` : 'не было'],
+    ];
+    el.querySelector('[data-facts]').innerHTML = rows.map(([k, t]) => `<div><span>${k}</span><b>${esc(t)}</b></div>`).join('');
+  }
+
+  async function loadStick() {
+    stickAt = Date.now();
+    try { const s = await api('/api/eybond'); stick = s.configured ? s : null; } catch (e) { /* keep the last */ }
+    renderStick();
+  }
 
   function card(b) {
     const ui = BOARDS[b.name] || { title: b.name, chip: '' };
@@ -27,6 +57,7 @@
   }
 
   function render() {
+    if (stick && Date.now() - stickAt > 3000) loadStick(); else renderStick();
     for (const b of list) {
       const el = document.getElementById('bd-' + b.name); if (!el) continue;
       const a = age(b.name), up = v(b.name, 'uptime'), rssi = v(b.name, 'rssi'), x = extra[b.name] || {};
@@ -130,8 +161,9 @@
 
   async function load() {
     try { list = (await api('/api/boards')).boards; } catch (e) { list = []; }
-    $('#boards').innerHTML = list.length ? list.map(card).join('')
-      : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>';
+    await loadStick();
+    $('#boards').innerHTML = (stick ? stickCard() : '') + (list.length ? list.map(card).join('')
+      : stick ? '' : '<div class="empty">Плат пока нет — подключите их в <a href="/wizard.html">мастере настройки</a>.</div>');
     for (const b of list) {
       const el = document.getElementById('bd-' + b.name);
       el.querySelector('[data-ping]').onclick = () => probe(b.name);

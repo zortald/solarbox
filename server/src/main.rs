@@ -263,6 +263,7 @@ async fn main() {
         .route("/api/catalog", get(catalog))
         .route("/api/compact", post(compact_now))
         .route("/api/boards", get(boards::list))
+        .route("/api/eybond", get(eybond::api))
         .route("/api/discovered", get(discovery::api))
         .route("/api/usb", get(usb::list))
         .route("/api/usb/identify", post(usb::identify_api))

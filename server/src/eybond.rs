@@ -71,6 +71,11 @@ pub struct Snapshot {
     pub last: Option<i64>,
     /// Last answer to the redirect datagram, or why it failed.
     pub redirect: Option<String>,
+    /// Connections since Solarbox started, and why the last one ended.
+    pub connects: u32,
+    pub dropped: Option<(i64, String)>,
+    /// When the last few QPIGS answers came (ms), for the real update rate.
+    pub recent: std::collections::VecDeque<i64>,
 }
 
 impl Live {
@@ -80,6 +85,41 @@ impl Live {
     fn update(&self, f: impl FnOnce(&mut Snapshot)) {
         f(&mut self.snap.lock().unwrap());
     }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// GET /api/eybond — the stick's state for the «Платы» page.
+pub async fn api(axum::extract::State(st): axum::extract::State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(c) = st.config.get().eybond.clone() else {
+        return axum::Json(serde_json::json!({ "configured": false })).into_response();
+    };
+    let s = st.eybond.snapshot();
+    // Average gap between the last answers, only while they are fresh.
+    let interval = match (s.recent.front(), s.recent.back()) {
+        (Some(a), Some(b)) if s.recent.len() > 1 && now_ms() - b < 10_000 => Some((b - a) as f64 / 1000.0 / (s.recent.len() - 1) as f64),
+        _ => None,
+    };
+    axum::Json(serde_json::json!({
+        "configured": true,
+        "stick": c.stick,
+        "port": c.port,
+        "poll": c.poll,
+        "connected": s.since.is_some(),
+        "stick_ip": s.stick,
+        "since": s.since,
+        "last": s.last,
+        "interval": interval,
+        "model": s.model,
+        "serial": s.serial,
+        "redirect": s.redirect,
+        "connects": s.connects,
+        "dropped": s.dropped.map(|(t, why)| serde_json::json!({ "ts": t, "why": why })),
+    }))
+    .into_response()
 }
 
 /// Is the inverter read through the stick on this site?
@@ -254,13 +294,18 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u64) {
     st.eybond.update(|s| {
         s.stick = Some(peer.ip().to_string());
         s.since = Some(now());
+        s.connects += 1;
+        s.recent.clear();
     });
     let mut c = Conn { sock, buf: Vec::new(), id: 0x50 };
     let why = run(&st, &mut c, &mut rx, gen).await;
     eprintln!("[eybond] stick {peer} gone: {why}");
     if st.eybond.generation.load(Ordering::SeqCst) == gen {
         *st.eybond.cmd.lock().unwrap() = None;
-        st.eybond.update(|s| s.since = None);
+        st.eybond.update(|s| {
+            s.since = None;
+            s.dropped = Some((now(), why.clone()));
+        });
     }
 }
 
@@ -342,7 +387,13 @@ async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Resul
     let ts = now();
     match qpigs_metrics(&g) {
         Some(m) => {
-            st.eybond.update(|s| s.last = Some(ts));
+            st.eybond.update(|s| {
+                s.last = Some(ts);
+                s.recent.push_back(now_ms());
+                while s.recent.len() > 30 {
+                    s.recent.pop_front();
+                }
+            });
             let mut db = st.db.lock().unwrap();
             if let Err(e) = crate::store(st, &mut db, "inverter", ts, &m) {
                 eprintln!("[eybond] store: {e}");
