@@ -3,9 +3,10 @@
 //! Read-only: only the 0x97 (device info) and 0x96 (cell info) requests are
 //! ever sent; settings are never written.
 //!
-//! Several BMS are read in turn — connect, take one cell frame, disconnect —
-//! because some controllers (the ATBM6031 in TV boxes) hold a single LE
-//! connection. Readings go into the same pipeline as a board's packets,
+//! Each Bluetooth controller (`adapter` in the config) has its own loop. A
+//! controller with one BMS holds the link; with several it reads them in
+//! turn — connect, take one cell frame, disconnect — because some
+//! controllers (the ATBM6031 in TV boxes) hold a single LE connection. Readings go into the same pipeline as a board's packets,
 //! under the same metric names (device "bms", "bms2", …).
 //!
 //! Protocol JK02_32S (fw 11.x and later); the frame layout follows
@@ -191,20 +192,62 @@ mod bluez {
         Connection, Proxy,
     };
 
-    const ADAPTER: &str = "/org/bluez/hci0";
     /// A whole round (all BMS) at most this often.
     const ROUND: Duration = Duration::from_secs(5);
     /// One BMS: connect, read, disconnect.
     const READ: Duration = Duration::from_secs(30);
 
+    /// One loop per controller; restarted when the BMS list changes.
     pub async fn run(st: AppState) {
-        let mut said = String::new();
+        let mut running: Vec<(String, Vec<(usize, JkBleCfg)>, tokio::task::JoinHandle<()>)> = Vec::new();
         loop {
             let list = st.config.get().jk_ble.clone();
-            if list.is_empty() {
-                sleep(Duration::from_secs(10)).await;
-                continue;
+            let mut groups: Vec<(String, Vec<(usize, JkBleCfg)>)> = Vec::new();
+            for (i, c) in list.into_iter().enumerate() {
+                let key = c.adapter.clone().unwrap_or_default().to_uppercase();
+                match groups.iter_mut().find(|g| g.0 == key) {
+                    Some(g) => g.1.push((i, c)),
+                    None => groups.push((key, vec![(i, c)])),
+                }
             }
+            let same = running.len() == groups.len() && running.iter().zip(&groups).all(|(r, g)| r.0 == g.0 && r.1 == g.1);
+            if !same {
+                for r in running.drain(..) {
+                    r.2.abort();
+                }
+                for (key, entries) in groups {
+                    let h = tokio::spawn(controller(st.clone(), key.clone(), entries.clone()));
+                    running.push((key, entries, h));
+                }
+            }
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// The D-Bus path of a controller named by address or "hciN" ("" = hci0).
+    async fn adapter_path(c: &Connection, key: &str) -> Result<String, String> {
+        if key.is_empty() {
+            return Ok("/org/bluez/hci0".into());
+        }
+        if key.to_lowercase().starts_with("hci") {
+            return Ok(format!("/org/bluez/{}", key.to_lowercase()));
+        }
+        let om = ObjectManagerProxy::builder(c)
+            .destination("org.bluez").map_err(|e| e.to_string())?
+            .path("/").map_err(|e| e.to_string())?
+            .build().await.map_err(|e| e.to_string())?;
+        for (p, ifs) in om.get_managed_objects().await.map_err(|e| e.to_string())? {
+            let addr = ifs.get("org.bluez.Adapter1").and_then(|a| a.get("Address")).and_then(|v| String::try_from(v.clone()).ok());
+            if addr.is_some_and(|a| a.eq_ignore_ascii_case(key)) {
+                return Ok(p.to_string());
+            }
+        }
+        Err(format!("нет Bluetooth-адаптера {key}"))
+    }
+
+    async fn controller(st: AppState, key: String, list: Vec<(usize, JkBleCfg)>) {
+        let mut said = String::new();
+        loop {
             let started = Instant::now();
             let conn = match Connection::system().await {
                 Ok(c) => c,
@@ -215,15 +258,26 @@ mod bluez {
                     continue;
                 }
             };
-            // One BMS: hold the link and take every cell frame (≈1 s).
+            let ad = match adapter_path(&conn, &key).await {
+                Ok(p) => p,
+                Err(e) => {
+                    for (i, c) in &list {
+                        failed(&st, &c.mac.to_uppercase(), &device_name(c, *i), e.clone());
+                    }
+                    sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            // One BMS on this controller: hold the link and take every cell frame (≈1 s).
             if list.len() == 1 {
-                let mac = list[0].mac.to_uppercase();
-                let dev = device_name(&list[0], 0);
+                let (i, c) = &list[0];
+                let mac = c.mac.to_uppercase();
+                let dev = device_name(c, *i);
                 let t = Instant::now();
                 // JK sends ≈2.5 cell frames a second; keep one per `every` seconds
-                let every = Duration::from_secs_f64((list[0].every - 0.05).clamp(0.3, 300.0));
+                let every = Duration::from_secs_f64((c.every - 0.05).clamp(0.3, 300.0));
                 let mut kept: Option<Instant> = None;
-                let r = read_once(&conn, &st, &mac, true, |m| {
+                let r = read_once(&conn, &ad, &st, &mac, true, |m| {
                     if kept.is_some_and(|k| k.elapsed() < every) {
                         return;
                     }
@@ -231,7 +285,7 @@ mod bluez {
                     record(&st, &mac, &dev, &m, t.elapsed().as_millis() as u64)
                 })
                 .await;
-                disconnect(&conn, &mac).await;
+                disconnect(&conn, &ad, &mac).await;
                 if let Err(e) = r {
                     failed(&st, &mac, &dev, e);
                 }
@@ -239,15 +293,15 @@ mod bluez {
                 continue;
             }
             // Several: in turn, one cell frame each — the controller may hold one link.
-            for (i, c) in list.iter().enumerate() {
+            for (i, c) in &list {
                 let mac = c.mac.to_uppercase();
-                let dev = device_name(c, i);
+                let dev = device_name(c, *i);
                 let t = Instant::now();
-                let r = timeout(READ, read_once(&conn, &st, &mac, false, |m| record(&st, &mac, &dev, &m, t.elapsed().as_millis() as u64)))
+                let r = timeout(READ, read_once(&conn, &ad, &st, &mac, false, |m| record(&st, &mac, &dev, &m, t.elapsed().as_millis() as u64)))
                     .await
                     .unwrap_or_else(|_| Err("timeout".into()));
                 // never leave a connection open: the next BMS needs the controller
-                disconnect(&conn, &mac).await;
+                disconnect(&conn, &ad, &mac).await;
                 if let Err(e) = r {
                     failed(&st, &mac, &dev, e);
                 }
@@ -288,8 +342,8 @@ mod bluez {
         timeout(Duration::from_secs(secs), f).await.unwrap_or_else(|_| Err(format!("{what}: нет ответа {secs} с")))
     }
 
-    fn dev_path(mac: &str) -> String {
-        format!("{ADAPTER}/dev_{}", mac.replace(':', "_"))
+    fn dev_path(ad: &str, mac: &str) -> String {
+        format!("{ad}/dev_{}", mac.replace(':', "_"))
     }
 
     async fn proxy<'a>(c: &Connection, path: String, iface: &'static str) -> Result<Proxy<'a>, String> {
@@ -315,12 +369,12 @@ mod bluez {
     }
 
     /// Make BlueZ know the device: a short LE discovery if it doesn't yet.
-    async fn ensure_known(c: &Connection, mac: &str) -> Result<(), String> {
-        let want = dev_path(mac);
+    async fn ensure_known(c: &Connection, ad_path: &str, mac: &str) -> Result<(), String> {
+        let want = dev_path(ad_path, mac);
         if objects(c).await?.iter().any(|o| o.0.as_str() == want) {
             return Ok(());
         }
-        let ad = proxy(c, ADAPTER.into(), "org.bluez.Adapter1").await?;
+        let ad = proxy(c, ad_path.to_string(), "org.bluez.Adapter1").await?;
         let filter: HashMap<&str, Value> = HashMap::from([("Transport", Value::from("le"))]);
         let _ = ad.call_method("SetDiscoveryFilter", &(filter,)).await;
         let _ = timeout(Duration::from_secs(10), ad.call_method("StartDiscovery", &())).await;
@@ -336,8 +390,8 @@ mod bluez {
         if found { Ok(()) } else { Err("не виден по Bluetooth".into()) }
     }
 
-    async fn disconnect(c: &Connection, mac: &str) {
-        if let Ok(d) = proxy(c, dev_path(mac), "org.bluez.Device1").await {
+    async fn disconnect(c: &Connection, ad: &str, mac: &str) {
+        if let Ok(d) = proxy(c, dev_path(ad, mac), "org.bluez.Device1").await {
             let _ = timeout(Duration::from_secs(8), d.call_method("Disconnect", &())).await;
             for _ in 0..20 {
                 match d.get_property::<bool>("Connected").await {
@@ -350,9 +404,9 @@ mod bluez {
 
     /// One session: connect, ask, take cell frames. `hold`: keep taking them
     /// until the link goes quiet; otherwise return after the first one.
-    async fn read_once(c: &Connection, st: &AppState, mac: &str, hold: bool, mut on_cells: impl FnMut(HashMap<String, f64>)) -> Result<(), String> {
-        within(25, "поиск", ensure_known(c, mac)).await?;
-        let path = dev_path(mac);
+    async fn read_once(c: &Connection, ad: &str, st: &AppState, mac: &str, hold: bool, mut on_cells: impl FnMut(HashMap<String, f64>)) -> Result<(), String> {
+        within(25, "поиск", ensure_known(c, ad, mac)).await?;
+        let path = dev_path(ad, mac);
         let d = proxy(c, path.clone(), "org.bluez.Device1").await?;
         if let Ok(r) = d.get_property::<i16>("RSSI").await {
             st.jkble.bms.lock().unwrap().entry(mac.to_string()).or_default().rssi = Some(r);
@@ -534,7 +588,7 @@ mod tests {
 
     #[test]
     fn device_names() {
-        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from), every: 1.0 };
+        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from), every: 1.0, adapter: None };
         assert_eq!(device_name(&c(None), 0), "bms");
         assert_eq!(device_name(&c(None), 1), "bms2");
         assert_eq!(device_name(&c(Some("bms3")), 0), "bms3");

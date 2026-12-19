@@ -430,6 +430,8 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
     let mut last_warn = 0;
     let mut last_mode = 0;
     let mut silent = 0u32;
+    // diagnostics: SOLARBOX_EYBOND_DROP=n ends the session after n misses
+    let drop_after = std::env::var("SOLARBOX_EYBOND_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32).max(1);
     loop {
         let started = Instant::now();
         if st.eybond.generation.load(Ordering::SeqCst) != gen {
@@ -453,8 +455,8 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
             Err(e) if e == "стик закрыл соединение" => return e,
             Err(e) => {
                 silent += 1;
-                if silent >= 3 {
-                    return format!("{e} (3 раза подряд)");
+                if silent >= drop_after {
+                    return format!("{e} ({silent} раза подряд)");
                 }
                 eprintln!("[eybond] skipped a poll: {e}");
             }

@@ -83,6 +83,11 @@ pub struct JkBleCfg {
     /// Seconds between stored readings while the link is held.
     #[serde(default = "d_jk_every")]
     pub every: f64,
+    /// Which Bluetooth controller reads it: its address ("E0:D3:…", stable
+    /// across boots) or "hci1"; default hci0. Each controller runs its own
+    /// loop, so BMS on different controllers are all held at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
 }
 fn d_jk_every() -> f64 { 1.0 }
 
