@@ -44,7 +44,7 @@ const UDP_PORT: u16 = 58899;
 /// How often the redirect is repeated (the stick forgets it after a while).
 const REDIRECT_EVERY: Duration = Duration::from_secs(20);
 /// One request → its answer, including the inverter's own serial round trip.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 const KEEPALIVE_EVERY: i64 = 30;
 const RATED_EVERY: i64 = 300;
 const WARN_EVERY: i64 = 30;
@@ -343,6 +343,7 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
     let mut last_rated = now();
     let mut last_warn = 0;
     let mut last_mode = 0;
+    let mut misses = 0u32;
     loop {
         let started = Instant::now();
         if st.eybond.generation.load(Ordering::SeqCst) != gen {
@@ -357,8 +358,19 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
         if mode {
             last_mode = now();
         }
-        if let Err(e) = poll_once(st, c, mode, warn).await {
-            return e;
+        // A shared line: the stick polls the inverter for its cloud too, so a
+        // NAK, a bad checksum or a missed answer happens. One is skipped; three
+        // in a row end the session (the stick comes back with the next redirect).
+        match poll_once(st, c, mode, warn).await {
+            Ok(()) => misses = 0,
+            Err(e) if e == "стик закрыл соединение" => return e,
+            Err(e) => {
+                misses += 1;
+                if misses >= 3 {
+                    return format!("{e} (3 раза подряд)");
+                }
+                eprintln!("[eybond] skipped a poll: {e}");
+            }
         }
         if now() - last_rated >= RATED_EVERY {
             if let Err(e) = rated(st, c).await {
@@ -419,7 +431,7 @@ async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Resul
                 eprintln!("[eybond] store: {e}");
             }
         }
-        None => eprintln!("[eybond] odd QPIGS answer: {g}"),
+        None => return Err(format!("инвертор ответил на QPIGS «{g}»")),
     }
     if mode {
         let m = c.pi30("QMOD").await?;
