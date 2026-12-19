@@ -328,6 +328,7 @@ async fn main() {
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::gate))
         // gzip for pages and JSON (the live stream is left alone by the default predicate)
         .layer(tower_http::compression::CompressionLayer::new())
+        .layer(axum::middleware::from_fn(timing))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -827,6 +828,21 @@ async fn series(State(st): State<AppState>, Query(q): Query<SeriesQ>) -> Respons
 
 async fn asset(State(st): State<AppState>, Path(path): Path<String>, h: HeaderMap) -> Response {
     files::serve(&st, &path, &h)
+}
+
+/// Requests that are slow, and every chart-data request, go to the log with
+/// their time: to see what a remote phone actually gets.
+async fn timing(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let what = format!("{} {}", req.method(), req.uri());
+    let ua = req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let t = std::time::Instant::now();
+    let r = next.run(req).await;
+    let ms = t.elapsed().as_millis();
+    if (ms >= 300 || what.contains("/api/series")) && !what.contains("/api/stream") {
+        let who = if ua.contains("Android") { "android" } else if ua.contains("iPhone") { "iphone" } else if ua.contains("Mac OS") { "mac" } else { "other" };
+        eprintln!("[http] {what} -> {} in {ms} ms ({who})", r.status().as_u16());
+    }
+    r
 }
 
 async fn shutdown() {

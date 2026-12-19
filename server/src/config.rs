@@ -80,7 +80,11 @@ pub struct JkBleCfg {
     /// Device name for its readings; default "bms", "bms2", … by position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Seconds between stored readings while the link is held.
+    #[serde(default = "d_jk_every")]
+    pub every: f64,
 }
+fn d_jk_every() -> f64 { 1.0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EybondCfg {

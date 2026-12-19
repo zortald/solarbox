@@ -220,10 +220,11 @@ mod bluez {
                 let mac = list[0].mac.to_uppercase();
                 let dev = device_name(&list[0], 0);
                 let t = Instant::now();
-                // JK sends ≈2.5 cell frames a second; one a second is plenty
+                // JK sends ≈2.5 cell frames a second; keep one per `every` seconds
+                let every = Duration::from_secs_f64((list[0].every - 0.05).clamp(0.3, 300.0));
                 let mut kept: Option<Instant> = None;
                 let r = read_once(&conn, &st, &mac, true, |m| {
-                    if kept.is_some_and(|k| k.elapsed() < Duration::from_millis(950)) {
+                    if kept.is_some_and(|k| k.elapsed() < every) {
                         return;
                     }
                     kept = Some(Instant::now());
@@ -533,7 +534,7 @@ mod tests {
 
     #[test]
     fn device_names() {
-        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from) };
+        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from), every: 1.0 };
         assert_eq!(device_name(&c(None), 0), "bms");
         assert_eq!(device_name(&c(None), 1), "bms2");
         assert_eq!(device_name(&c(Some("bms3")), 0), "bms3");

@@ -224,13 +224,16 @@
   const hidden = new Set(load('sbFlowHidden', []));
   const cache = {};   // k → {ts, v} for the current period
   const OUTAGE_BG = 'rgba(248,81,73,0.22)';
-  let chartsAt = 0;
+  let chartsAt = 0, loading = false, fetchGen = 0;
 
   function controls() {
     $('#fc-ranges').innerHTML = Object.entries(PERIODS).filter(([k]) => k !== '30d')
       .map(([k, [l]]) => `<button class="btn${k === period ? ' on' : ''}" data-p="${k}">${l}</button>`).join('');
     document.querySelectorAll('#fc-ranges button').forEach((b) => (b.onclick = () => {
-      period = b.dataset.p; store('sbFlowPeriod', period); controls(); chartsAt = 0; charts();
+      period = b.dataset.p; store('sbFlowPeriod', period); controls();
+      // a new period: drop the old lines and any answer still on its way
+      for (const k of Object.keys(cache)) delete cache[k];
+      chartsAt = 0; loading = false; fetchGen++; charts();
     }));
     $('#fc-legend').innerHTML = CHART.map((c) => `<label><input type="checkbox" data-k="${c.k}"${hidden.has(c.k) ? '' : ' checked'}>` +
       `<i style="background:${c.color}"></i>${c.label}${c.axis === 'right' ? ' (правая шкала)' : ''}</label>`).join('') +
@@ -244,15 +247,23 @@
 
   async function charts(redrawOnly) {
     const [from, to] = PERIODS[period][1]();
-    const due = Date.now() - chartsAt >= 60000 || CHART.some((c) => !hidden.has(c.k) && !cache[c.k]);
-    if (due && redrawOnly !== true || redrawOnly === true && CHART.some((c) => !hidden.has(c.k) && !cache[c.k])) {
+    // One fetch at a time: on a slow link a tick must not send the same series
+    // again while the previous request is still on its way.
+    const missing = CHART.some((c) => !hidden.has(c.k) && !cache[c.k]);
+    const due = Date.now() - chartsAt >= 60000 || missing;
+    if (!loading && (redrawOnly === true ? missing : due)) {
       chartsAt = Date.now();
+      loading = true;
+      const gen = ++fetchGen, got = {};
       // Only fetch what's shown; hidden series aren't loaded at all.
       await Promise.all(CHART.filter((c) => !hidden.has(c.k)).map(async (c) => {
-        try { cache[c.k] = await api(`/api/series?device=${c.d}&metric=${c.m}&from=${from}&to=${to}&points=500`); }
-        catch (e) { cache[c.k] = { ts: [], v: [] }; }
+        try { got[c.k] = await api(`/api/series?device=${c.d}&metric=${c.m}&from=${from}&to=${to}&points=500`); }
+        catch (e) { got[c.k] = { ts: [], v: [] }; }
       }));
+      if (gen !== fetchGen) return; // the period changed meanwhile
+      Object.assign(cache, got);
       for (const c of CHART) if (hidden.has(c.k)) delete cache[c.k];
+      loading = false;
     }
     // Between fetches (once a minute) the lines grow from the live stream, no
     // requests: the newest packet is added when it is a step past the last point.
