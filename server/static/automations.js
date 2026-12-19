@@ -9,7 +9,11 @@
   // Virtual devices the server provides: local clock and today's energy (kWh).
   const VIRTUAL = { clock: ['minute', 'weekday'], energy: ['pv_today', 'load_today', 'grid_today', 'chg_today', 'dis_today'] };
   const VLABEL = { minute: 'время суток', weekday: 'день недели', pv_today: 'солнце, кВт·ч', load_today: 'дом, кВт·ч', grid_today: 'из сети ≈, кВт·ч', chg_today: 'в АКБ, кВт·ч', dis_today: 'из АКБ, кВт·ч' };
-  const DEVLABEL = { clock: 'Время', energy: 'Энергия за сегодня', inverter: 'Инвертор', bms: 'АКБ / BMS' };
+  const DEVLABEL = new Proxy({ clock: 'Время', energy: 'Энергия за сегодня', inverter: 'Инвертор', bms: 'АКБ / BMS', eybond: 'Связь со стиком инвертора' }, {
+    // packs of a bank: bms2 → «АКБ 2 / BMS»; the first one becomes «АКБ 1» once there are several
+    get: (t, d) => typeof d === 'string' && /^bms\d+$/.test(d) ? `АКБ ${d.slice(3)} / BMS`
+      : d === 'bms' && catalog.some((c) => /^bms\d+$/.test(c.device)) ? 'АКБ 1 / BMS' : t[d],
+  });
   const DOW = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
   const hm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(Math.round(m % 60)).padStart(2, '0')}`;
   const toMin = (t) => { const [h, m] = (t || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };

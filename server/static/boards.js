@@ -88,7 +88,7 @@
   // JK BMS read over this machine's own Bluetooth, in turn.
   let jk = [], jkAt = 0;
   const jkCard = (b, i) => `<div class="board" id="bd-jk${i}">
-      <div class="bh"><b>Батарея ${esc(b.device)}</b><span class="muted">JK BMS по Bluetooth этой машины · ${esc(b.mac)}</span><span class="bst" data-st></span></div>
+      <div class="bh"><b>${esc(/^bms\d*$/.test(b.device) ? (jk.length > 1 ? 'АКБ ' + (b.device === 'bms' ? 1 : b.device.slice(3)) : 'АКБ') : 'Батарея ' + b.device)}</b><span class="muted">JK BMS по Bluetooth этой машины · ${esc(b.mac)}</span><span class="bst" data-st></span></div>
       <div class="facts" data-facts></div>
     </div>`;
 

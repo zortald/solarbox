@@ -32,12 +32,24 @@
     cell_delta: { label: 'Разброс ячеек', unit: 'В', color: '#db61a2' },
     bal_a: { label: 'Ток балансировки', unit: 'А', color: '#a371f7' },
   };
-  for (let i = 1; i <= 8; i++) {
+  // link log of the inverter's Wi-Fi stick (device "eybond", per minute)
+  Object.assign(META, {
+    link_ok: { label: 'Ответов инвертора за минуту', unit: '', color: '#3fb950' },
+    link_nak: { label: 'NAK за минуту', unit: '', color: '#e3b341' },
+    link_silent: { label: 'Молчаний за минуту', unit: '', color: '#f85149' },
+    link_bad: { label: 'Битых ответов за минуту', unit: '', color: '#db61a2' },
+    link_connects: { label: 'Переподключений стика за минуту', unit: '', color: '#8b98a8' },
+    link_gap_s: { label: 'Самая длинная пауза', unit: 'с', color: '#f0883e' },
+  });
+  for (let i = 1; i <= 16; i++) {
     META['c' + i] = { label: 'Ячейка ' + i, unit: 'В', color: '#56d4dd' };
     META['r' + i] = { label: 'Сопр. ячейки ' + i, unit: 'Ом', color: '#a371f7' };
   }
   const HIDDEN = new Set(['chg', 'dsg', 'bal', 'cell_min_i', 'cell_max_i', 'uptime']);
-  const DEV = { inverter: 'Инвертор', bms: 'АКБ / BMS' };
+  const DEV = { inverter: 'Инвертор', eybond: 'Связь со стиком инвертора' };
+  // packs of the bank: «АКБ / BMS» alone, «АКБ 1», «АКБ 2»… when there are several
+  const many = () => state.catalog.some((it) => /^bms\d+$/.test(it.device));
+  const devName = (dev) => /^bms\d*$/.test(dev) ? (many() ? `АКБ ${dev === 'bms' ? 1 : dev.slice(3)} / BMS` : 'АКБ / BMS') : DEV[dev] || dev;
   // config.json → ui.metrics overrides/extends these labels live.
   const meta = (m) => Object.assign({ label: m, unit: '', color: '#4ea3ff' }, META[m], SB.cfg.ui.metrics?.[m]);
   SB.metricLabel = (m) => meta(m).label;
@@ -55,7 +67,7 @@
   function picker() {
     const by = {};
     for (const it of state.catalog) if (!HIDDEN.has(it.metric)) (by[it.device] ||= []).push(it.metric);
-    $('#h-metrics').innerHTML = Object.keys(by).sort().map((dev) => `<details${dev === 'inverter' ? ' open' : ''}><summary>${DEV[dev] || dev}</summary>` +
+    $('#h-metrics').innerHTML = Object.keys(by).sort().map((dev) => `<details${dev === 'inverter' ? ' open' : ''}><summary>${devName(dev)}</summary>` +
       by[dev].map((m) => { const k = dev + '/' + m; return `<label><input type="checkbox" data-k="${k}"${state.selected.has(k) ? ' checked' : ''}>${meta(m).label}</label>`; }).join('') +
       '</details>').join('');
     document.querySelectorAll('#h-metrics input').forEach((i) => (i.onchange = () => { i.checked ? state.selected.add(i.dataset.k) : state.selected.delete(i.dataset.k); charts(); }));
@@ -65,7 +77,7 @@
     const host = $('#h-charts'), keys = [...state.selected];
     if (!keys.length) { host.innerHTML = '<div class="empty">Выбери показатели.</div>'; return; }
     const [from, to] = PERIODS[state.period][1]();
-    host.innerHTML = keys.map((k) => { const m = meta(k.split('/')[1]); return `<div class="chart" data-k="${k}"><div class="ch"><b>${m.label}</b><span data-cur></span></div><canvas></canvas></div>`; }).join('');
+    host.innerHTML = keys.map((k) => { const [dev, mt] = k.split('/'), m = meta(mt), pre = /^bms\d*$/.test(dev) && many() ? devName(dev).replace(' / BMS', '') + ': ' : ''; return `<div class="chart" data-k="${k}"><div class="ch"><b>${pre}${m.label}</b><span data-cur></span></div><canvas></canvas></div>`; }).join('');
     for (const k of keys) {
       const [dev, m] = k.split('/'), mt = meta(m), el = host.querySelector(`[data-k="${CSS.escape(k)}"]`);
       try {

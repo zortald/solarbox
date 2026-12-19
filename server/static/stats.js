@@ -12,12 +12,24 @@
     { k: 'chg', label: 'В АКБ', color: '#3fb950' },
     { k: 'dis', label: 'Из АКБ', color: '#56d4dd' },
   ];
-  const DAYSER = [
-    { k: 'pv', d: 'inverter', m: 'pv_w', label: 'Солнце', unit: 'Вт', color: '#f5b041' },
-    { k: 'load', d: 'inverter', m: 'ac_out_w', label: 'Дом', unit: 'Вт', color: '#ff9eb5' },
-    { k: 'batt', d: 'bms', m: 'bms_w', label: 'АКБ ±', unit: 'Вт', color: '#3fb950' },
-    { k: 'soc', d: 'bms', m: 'soc', label: 'Заряд АКБ', unit: '%', color: '#56d4dd', axis: 'right', fixed: [0, 100] },
-  ];
+  // Day curves: battery lines per pack of the bank (bms, bms2, …); one pack keeps the plain names.
+  const PACK_COL = [['#3fb950', '#56d4dd'], ['#a371f7', '#d2a8ff'], ['#2ea043', '#39c5cf'], ['#8957e5', '#bc8cff']];
+  const packNo = (d) => (d === 'bms' ? 1 : +d.slice(3));
+  function daySer() {
+    const found = Object.keys(SB.L).filter((d) => /^bms\d*$/.test(d)).sort((a, b) => packNo(a) - packNo(b));
+    const ps = found.length ? found : ['bms'], one = ps.length === 1;
+    return [
+      { k: 'pv', d: 'inverter', m: 'pv_w', label: 'Солнце', unit: 'Вт', color: '#f5b041' },
+      { k: 'load', d: 'inverter', m: 'ac_out_w', label: 'Дом', unit: 'Вт', color: '#ff9eb5' },
+      ...ps.flatMap((d, i) => {
+        const n = packNo(d), sfx = n === 1 ? '' : String(n), [cw, cs] = PACK_COL[i % PACK_COL.length];
+        return [
+          { k: 'batt' + sfx, d, m: 'bms_w', label: one ? 'АКБ ±' : `АКБ ${n} ±`, unit: 'Вт', color: cw },
+          { k: 'soc' + sfx, d, m: 'soc', label: one ? 'Заряд АКБ' : `Заряд АКБ ${n}`, unit: '%', color: cs, axis: 'right', fixed: [0, 100] },
+        ];
+      }),
+    ];
+  }
   const OUT_BG = 'rgba(248,81,73,0.22)';
   // [key, label, days of energy data to fetch]; «day» also fetches 30 for the table
   // «month» fetches from the month's start up to today (computed in fetchData)
@@ -164,6 +176,7 @@
     $('#sd-next').disabled = day >= iso(new Date());
     const from = Math.floor(new Date(day + 'T00:00:00') / 1000), to = Math.floor(new Date(shift(day, 1) + 'T00:00:00') / 1000);
     const now = Math.floor(Date.now() / 1000);
+    const DAYSER = daySer();
     const [series, out, energy] = await Promise.all([
       Promise.all(DAYSER.map((c) => api(`/api/series?device=${c.d}&metric=${c.m}&from=${from}&to=${Math.min(to, now)}&points=600`).catch(() => ({ ts: [], v: [] })))),
       api(`/api/outages?from=${from}&to=${to}`).catch(() => ({ items: [] })),
@@ -171,13 +184,13 @@
     ]);
     const outs = clipOuts(out.items, from, to);
     cur = energy.currency || cur; hasTariff = !!energy.tariffs;
-    dayData = { day, from, to, series, outs, kwh: (energy.days || []).find((d) => d.day === day) || {} };
+    dayData = { day, from, to, series, outs, ser: DAYSER, kwh: (energy.days || []).find((d) => d.day === day) || {} };
     if (range === 'day') render();
   }
 
   function dayView() {
     if (!dayData || dayData.day !== day) { loadDay(); return; }
-    const { from, to, series, outs, kwh } = dayData;
+    const { from, to, series, outs, kwh, ser: DAYSER } = dayData;
     const s = Object.fromEntries(DAYSER.map((c, i) => [c.k, series[i]]));
     // Exact daily peaks come from the server; the curve is only a fallback.
     const fromCurve = (k, fn) => (s[k].v.length ? fn(...s[k].v) : undefined);
