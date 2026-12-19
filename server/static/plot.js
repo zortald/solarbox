@@ -204,10 +204,16 @@
       rows.forEach((r, i) => { ctx.fillStyle = r.color || '#e6edf3'; ctx.fillText(r.text, bx + 6, PAD.t + 19 + i * 14); });
     }
 
-    canvas.onmousemove = (e) => hover(e.clientX - canvas.getBoundingClientRect().left);
-    canvas.ontouchmove = (e) => { if (e.touches[0]) hover(e.touches[0].clientX - canvas.getBoundingClientRect().left); };
-    canvas.onmouseleave = () => hover(null);
-    render();
+    // The pointer is remembered on the canvas: a live chart redraws every
+    // second and must keep the tooltip where it was. After a touch it stays
+    // a few seconds so it can be read without the finger on the screen.
+    const at = (cx) => cx - canvas.getBoundingClientRect().left;
+    canvas.onmousemove = (e) => { canvas._hx = at(e.clientX); canvas._hxUntil = Infinity; hover(canvas._hx); };
+    canvas.onmouseleave = () => { canvas._hx = null; hover(null); };
+    canvas.ontouchstart = canvas.ontouchmove = (e) => { if (e.touches[0]) { canvas._hx = at(e.touches[0].clientX); canvas._hxUntil = Infinity; hover(canvas._hx); } };
+    canvas.ontouchend = () => { canvas._hxUntil = Date.now() + 8000; };
+    if (canvas._hx != null && Date.now() < (canvas._hxUntil ?? 0)) hover(canvas._hx);
+    else { canvas._hx = null; render(); }
   };
 
   // Shared period presets: key → [label, () => [from, to]]. «Сегодня» = local 00:00–24:00.
