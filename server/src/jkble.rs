@@ -3,10 +3,11 @@
 //! Read-only: only the 0x97 (device info) and 0x96 (cell info) requests are
 //! ever sent; settings are never written.
 //!
-//! Each Bluetooth controller (`adapter` in the config) has its own loop. A
-//! controller with one BMS holds the link; with several it reads them in
-//! turn — connect, take one cell frame, disconnect — because some
-//! controllers (the ATBM6031 in TV boxes) hold a single LE connection. Readings go into the same pipeline as a board's packets,
+//! Every BMS holds its own link and has its own loop, several on one
+//! controller at once (`adapter` in the config picks it). BMS marked `turns`
+//! on the same controller share one loop instead and are read in turn —
+//! connect, take one cell frame, disconnect — for controllers that hold a
+//! single LE connection (the ATBM6031 in TV boxes). Readings go into the same pipeline as a board's packets,
 //! under the same metric names (device "bms", "bms2", …).
 //!
 //! Protocol JK02_32S (fw 11.x and later); the frame layout follows
@@ -204,7 +205,9 @@ mod bluez {
             let list = st.config.get().jk_ble.clone();
             let mut groups: Vec<(String, Vec<(usize, JkBleCfg)>)> = Vec::new();
             for (i, c) in list.into_iter().enumerate() {
-                let key = c.adapter.clone().unwrap_or_default().to_uppercase();
+                // own loop per BMS; `turns` ones share their controller's loop
+                let ad = c.adapter.clone().unwrap_or_default().to_uppercase();
+                let key = if c.turns { format!("{ad}|turns") } else { format!("{ad}|{}", c.mac.to_uppercase()) };
                 match groups.iter_mut().find(|g| g.0 == key) {
                     Some(g) => g.1.push((i, c)),
                     None => groups.push((key, vec![(i, c)])),
@@ -246,6 +249,7 @@ mod bluez {
     }
 
     async fn controller(st: AppState, key: String, list: Vec<(usize, JkBleCfg)>) {
+        let key = key.split('|').next().unwrap_or_default().to_string();
         let mut said = String::new();
         loop {
             let started = Instant::now();
@@ -588,7 +592,7 @@ mod tests {
 
     #[test]
     fn device_names() {
-        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from), every: 1.0, adapter: None };
+        let c = |d: Option<&str>| JkBleCfg { mac: "AA:BB:CC:DD:EE:FF".into(), device: d.map(String::from), every: 1.0, adapter: None, turns: false };
         assert_eq!(device_name(&c(None), 0), "bms");
         assert_eq!(device_name(&c(None), 1), "bms2");
         assert_eq!(device_name(&c(Some("bms3")), 0), "bms3");

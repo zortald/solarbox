@@ -84,10 +84,15 @@ pub struct JkBleCfg {
     #[serde(default = "d_jk_every")]
     pub every: f64,
     /// Which Bluetooth controller reads it: its address ("E0:D3:…", stable
-    /// across boots) or "hci1"; default hci0. Each controller runs its own
-    /// loop, so BMS on different controllers are all held at once.
+    /// across boots) or "hci1"; default hci0. Every BMS holds its own link,
+    /// several on one controller at once, unless `turns` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    /// Read in turn with the other `turns` BMS of the same controller
+    /// (connect, one frame, disconnect) — for controllers that hold a single
+    /// LE link, like the ATBM6031 in TV boxes. Default: hold its own link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turns: bool,
 }
 fn d_jk_every() -> f64 { 1.0 }
 

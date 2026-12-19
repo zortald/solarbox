@@ -42,8 +42,10 @@ Key server modules: `energy.rs` (per-packet integration → `energy_daily`,
 stick: UDP `set>server` redirect + PI30 over the stick's TCP; config key
 `eybond`), `jkble.rs` (JK BMS over the host's own Bluetooth via BlueZ/D-Bus,
 read-only; config key `jk_ble`, each entry may name its controller in
-`adapter` (address or `hciN`, default hci0); one loop per controller — a
-controller with one BMS holds it, with several reads them in turn; a USB
+`adapter` (address or `hciN`, default hci0); every BMS holds its own link,
+several on one controller at once (a USB Realtek adapter holds two);
+`turns: true` reads such BMS in turn instead, for single-link controllers
+like the ATBM6031 in TV boxes; a USB
 Realtek adapter needs `firmware-realtek` and, if it first shows up as a
 CD-ROM, `usb-modeswitch`; built only where 64-bit atomics exist), `automations.rs` (rules, journal, persisted state), `auth.rs`
 (router-login sessions, emergency password), `tls.rs` (self-signed HTTPS on
