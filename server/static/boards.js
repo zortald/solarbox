@@ -3,12 +3,13 @@
 
 (() => {
   const { $, esc, BOARDS, v, age, ago, dur, num, api, entity, act, toast, requireAdmin, page } = SB;
-  let list = [], extra = {}, built = false, flashing = false, stick = null, stickAt = 0;
+  let list = [], extra = {}, built = false, flashing = false, stick = null, stickAt = 0, stickLog = null, logAt = 0;
 
   // The inverter read through its stock Wi-Fi stick: no board, its own card.
   const stickCard = () => `<div class="board" id="bd-stick">
       <div class="bh"><b>Инвертор</b><span class="muted">Wi-Fi-стик Eybond / SmartESS · ${esc(stick.stick)}</span><span class="bst" data-st></span></div>
       <div class="facts" data-facts></div>
+      <div data-log></div>
       <p class="muted small">Solarbox раз в 20 с просит стик подключаться к нему вместо облака и сам опрашивает инвертор. Пока так, приложение SmartESS показывает «offline»; остановится Solarbox — стик сам вернётся в облако.</p>
     </div>`;
 
@@ -28,6 +29,24 @@
       ['Последний обрыв', s.dropped ? `${ago(Date.now() / 1000 - s.dropped.ts)}: ${s.dropped.why}` : 'не было'],
     ];
     el.querySelector('[data-facts]').innerHTML = rows.map(([k, t]) => `<div><span>${k}</span><b>${esc(t)}</b></div>`).join('');
+    renderLog(el.querySelector('[data-log]'));
+  }
+
+  // Link quality by hour (today, then yesterday): how many polls the
+  // inverter answered, how it failed, reconnects, the longest gap.
+  function renderLog(box) {
+    const hs = stickLog?.hours || [];
+    if (!hs.length) { box.innerHTML = ''; return; }
+    const pct = (h) => { const n = h.ok + h.nak + h.silent + h.bad; return n ? Math.round((100 * h.ok) / n) + ' %' : '—'; };
+    const gap = (s) => (s >= 120 ? Math.round(s / 60) + ' мин' : Math.round(s) + ' с');
+    let day = '';
+    const rows = hs.map((h) => {
+      const head = h.day !== day ? `<tr><th colspan="6">${h.today ? 'Сегодня' : esc(h.day)}</th></tr>` : '';
+      day = h.day;
+      return head + `<tr><td>${String(h.hour).padStart(2, '0')}:00</td><td>${Math.round(h.ok)}</td><td>${pct(h)}</td>` +
+        `<td title="NAK / молчание / битые">${Math.round(h.nak)} / ${Math.round(h.silent)} / ${Math.round(h.bad)}</td><td>${Math.round(h.connects)}</td><td>${gap(h.gap_s)}</td></tr>`;
+    }).join('');
+    box.innerHTML = `<h3 class="small">Связь с инвертором по часам</h3><div class="tscroll"><table class="stab"><tr><th>Час</th><th>Показаний</th><th>Ответил</th><th>NAK / молчал / битые</th><th>Переподкл.</th><th>Макс. пауза</th></tr>${rows}</table></div>`;
   }
 
   // Search: who on the LAN answers the stick's redirect command.
@@ -99,6 +118,11 @@
   async function loadStick() {
     stickAt = Date.now();
     try { const s = await api('/api/eybond'); stick = s.configured ? s : null; } catch (e) { /* keep the last */ }
+    // the hourly log changes once a minute
+    if (stick && Date.now() - logAt > 60000) {
+      logAt = Date.now();
+      try { stickLog = await api('/api/eybond/log'); } catch (e) { /* keep the last */ }
+    }
     renderStick();
   }
 

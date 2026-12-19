@@ -361,3 +361,4 @@ body.wz main { max-width: 640px; }
   border: 1px solid var(--line); border-radius: 10px; }
 .wzfw small { display: block; margin-top: 2px; }
 .wzfw.warn { border-color: var(--warn, #d29922); }
+.tscroll { overflow-x: auto; }

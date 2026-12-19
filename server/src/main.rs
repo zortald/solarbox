@@ -269,6 +269,7 @@ async fn main() {
         .route("/api/compact", post(compact_now))
         .route("/api/boards", get(boards::list))
         .route("/api/eybond", get(eybond::api))
+        .route("/api/eybond/log", get(eybond::log))
         .route("/api/eybond/search", post(eybond::search))
         .route("/api/eybond/use", post(eybond::use_stick))
         .route("/api/jkble", get(jkble::api))

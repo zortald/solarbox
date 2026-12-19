@@ -69,6 +69,157 @@ pub struct Live {
     generation: AtomicU32,
     /// Sticks that connected but aren't ours (found by a search): ip → (serial, when).
     seen: Mutex<HashMap<String, (Option<String>, i64)>>,
+    /// Link quality of the current minute (stored once a minute as device "eybond").
+    link: Mutex<Link>,
+}
+
+// ---- link log ---------------------------------------------------------------
+
+/// What one poll of the inverter gave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ev {
+    Ok,
+    Nak,
+    Silent,
+    Bad,
+}
+
+/// A failed poll's reason → kind: the inverter said NAK, said nothing
+/// (the stick's empty answer or our timeout), or said something unusable.
+fn kind(e: &str) -> Ev {
+    if e.contains("NAK") {
+        Ev::Nak
+    } else if e.contains("нет ответа") || e.contains("пустой") {
+        Ev::Silent
+    } else {
+        Ev::Bad
+    }
+}
+
+/// Counters of one minute. `gap_ms`: the longest time without a reading seen
+/// by the end of that minute (a long outage shows as a growing gap).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct LinkMinute {
+    pub ok: u32,
+    pub nak: u32,
+    pub silent: u32,
+    pub bad: u32,
+    pub connects: u32,
+    pub gap_ms: i64,
+}
+
+#[derive(Default)]
+pub struct Link {
+    cur: LinkMinute,
+    minute: i64,
+    last_ok_ms: Option<i64>,
+}
+
+impl Link {
+    fn note(&mut self, at_ms: i64, ev: Ev) {
+        match ev {
+            Ev::Ok => {
+                if let Some(l) = self.last_ok_ms {
+                    self.cur.gap_ms = self.cur.gap_ms.max(at_ms - l);
+                }
+                self.last_ok_ms = Some(at_ms);
+                self.cur.ok += 1;
+            }
+            Ev::Nak => self.cur.nak += 1,
+            Ev::Silent => self.cur.silent += 1,
+            Ev::Bad => self.cur.bad += 1,
+        }
+    }
+    /// Close the minute that has ended by `at_ms`: (its start, unix s; counters).
+    fn roll(&mut self, at_ms: i64) -> Option<(i64, LinkMinute)> {
+        let m = at_ms.div_euclid(60_000);
+        if self.minute == 0 {
+            self.minute = m;
+            return None;
+        }
+        if m <= self.minute {
+            return None;
+        }
+        let end = (self.minute + 1) * 60_000;
+        let mut done = std::mem::take(&mut self.cur);
+        if let Some(l) = self.last_ok_ms {
+            done.gap_ms = done.gap_ms.max(end - l);
+        }
+        let start = self.minute * 60;
+        self.minute = m;
+        Some((start, done))
+    }
+}
+
+fn note(st: &AppState, ev: Ev) {
+    st.eybond.link.lock().unwrap().note(now_ms(), ev);
+}
+
+/// Once a minute: the last minute's link counters into the database.
+async fn link_loop(st: AppState) {
+    loop {
+        let ms = now_ms();
+        tokio::time::sleep(Duration::from_millis((60_000 - ms.rem_euclid(60_000) + 200) as u64)).await;
+        let done = st.eybond.link.lock().unwrap().roll(now_ms());
+        let Some((ts, m)) = done else { continue };
+        if st.config.get().eybond.is_none() {
+            continue;
+        }
+        let metrics = HashMap::from([
+            ("link_ok".to_string(), m.ok as f64),
+            ("link_nak".to_string(), m.nak as f64),
+            ("link_silent".to_string(), m.silent as f64),
+            ("link_bad".to_string(), m.bad as f64),
+            ("link_connects".to_string(), m.connects as f64),
+            ("link_gap_s".to_string(), (m.gap_ms as f64 / 1000.0).round()),
+        ]);
+        let mut db = st.db.lock().unwrap();
+        if let Err(e) = crate::store(&st, &mut db, "eybond", ts, &metrics) {
+            eprintln!("[eybond] link log: {e}");
+        }
+    }
+}
+
+/// GET /api/eybond/log — link quality by local hour for today and yesterday:
+/// readings, NAK, silence, bad answers, reconnects, longest gap.
+pub async fn log(axum::extract::State(st): axum::extract::State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let tz = st.config.get().timezone;
+    let from = now() - 2 * 86_400;
+    let rows: Vec<(i64, String, f64)> = {
+        let db = st.db.lock().unwrap();
+        let q = db.prepare_cached(
+            "SELECT p.ts, m.metric, p.v FROM points p JOIN metrics m ON m.id = p.mid
+             WHERE m.device = 'eybond' AND p.ts >= ?1 ORDER BY p.ts",
+        );
+        match q.and_then(|mut q| q.query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as f64 / 1000.0)))?.collect()) {
+            Ok(r) => r,
+            Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    };
+    let today = tz.day(now());
+    // (day, hour) → sums, longest gap, minutes seen
+    let mut hours: std::collections::BTreeMap<(String, i64), HashMap<String, f64>> = Default::default();
+    for (ts, metric, v) in rows {
+        let h = hours.entry((tz.day(ts), tz.minute_of_day(ts) / 60)).or_default();
+        let k = metric.trim_start_matches("link_").to_string();
+        let e = h.entry(k.clone()).or_insert(0.0);
+        if k == "gap_s" { *e = e.max(v) } else { *e += v }
+        if k == "ok" {
+            *h.entry("minutes".into()).or_insert(0.0) += 1.0;
+        }
+    }
+    let list: Vec<_> = hours
+        .into_iter()
+        .rev()
+        .map(|((day, hour), m)| {
+            let g = |k: &str| m.get(k).copied().unwrap_or(0.0);
+            serde_json::json!({ "day": day, "today": day == today, "hour": hour, "minutes": g("minutes"),
+                "ok": g("ok"), "nak": g("nak"), "silent": g("silent"), "bad": g("bad"),
+                "connects": g("connects"), "gap_s": g("gap_s") })
+        })
+        .collect();
+    axum::Json(serde_json::json!({ "hours": list })).into_response()
 }
 
 #[derive(Default, Clone, Debug)]
@@ -162,6 +313,8 @@ pub async fn command(st: &AppState, cmd: &str) -> Result<String, String> {
 pub fn spawn(st: AppState) {
     let s = st.clone();
     tokio::spawn(async move { redirect_loop(s).await });
+    let s = st.clone();
+    tokio::spawn(async move { link_loop(s).await });
     tokio::spawn(async move { listen_loop(st).await });
 }
 
@@ -344,6 +497,7 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u32) {
         s.connects += 1;
         s.recent.clear();
     });
+    st.eybond.link.lock().unwrap().cur.connects += 1;
     let mut c = Conn { sock, buf: Vec::new(), id: 0x50 };
     let why = run(&st, &mut c, &mut rx, gen).await;
     eprintln!("[eybond] stick {peer} gone: {why}");
@@ -454,6 +608,7 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
             Ok(()) => silent = 0,
             Err(e) if e == "стик закрыл соединение" => return e,
             Err(e) => {
+                note(st, kind(&e));
                 silent += 1;
                 if silent >= drop_after {
                     return format!("{e} ({silent} раза подряд)");
@@ -520,6 +675,7 @@ async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Resul
     let nominal = st.eybond.snapshot().qpiri.as_deref().and_then(|q| q.trim_start_matches('(').split_whitespace().nth(7)?.parse::<f64>().ok());
     match qpigs_metrics(&g).filter(|m| plausible(m, nominal)) {
         Some(m) => {
+            note(st, Ev::Ok);
             st.eybond.update(|s| {
                 s.last = Some(ts);
                 s.recent.push_back(now_ms());
@@ -878,6 +1034,32 @@ fn qpigs_metrics(t: &str) -> Option<HashMap<String, f64>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn link_minutes_and_gaps() {
+        let mut l = Link::default();
+        let m0 = 1_000 * 60_000; // a minute boundary in ms
+        assert_eq!(l.roll(m0 + 100), None, "first call only starts the clock");
+        l.note(m0 + 1_000, Ev::Ok);
+        l.note(m0 + 2_000, Ev::Ok);
+        l.note(m0 + 3_000, Ev::Nak);
+        l.note(m0 + 11_000, Ev::Silent);
+        l.note(m0 + 12_000, Ev::Ok); // 10 s without a reading
+        l.note(m0 + 13_000, Ev::Bad);
+        assert_eq!(l.roll(m0 + 59_000), None, "the minute isn't over");
+        let (ts, m) = l.roll(m0 + 60_100).unwrap();
+        assert_eq!(ts, m0 / 1000);
+        assert_eq!((m.ok, m.nak, m.silent, m.bad), (3, 1, 1, 1));
+        assert_eq!(m.gap_ms, 48_000, "the open gap to the minute's end counts");
+        // a silent minute: nothing came, the gap keeps growing
+        let (_, m) = l.roll(m0 + 120_100).unwrap();
+        assert_eq!((m.ok, m.gap_ms), (0, 108_000));
+        assert_eq!(kind("QPIGS не прошёл проверку: «NAK»"), Ev::Nak);
+        assert_eq!(kind("нет ответа"), Ev::Silent);
+        assert_eq!(kind("пустой или странный ответ инвертора (0 байт)"), Ev::Silent);
+        assert_eq!(kind("ответ инвертора с неверной контрольной суммой"), Ev::Bad);
+    }
+
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
