@@ -170,7 +170,7 @@ pub fn spawn(st: AppState) {
 async fn redirect_loop(st: AppState) {
     let mut said = String::new();
     loop {
-        if let Some(c) = st.config.get().eybond.clone() {
+        if let Some(c) = st.config.get().eybond.clone().filter(|c| c.redirect) {
             let r = redirect(&c).await;
             let line = match &r {
                 Ok((me, ans)) => format!("stick {} → {me}:{}: {ans}", c.stick, c.port),

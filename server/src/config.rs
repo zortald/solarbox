@@ -101,10 +101,17 @@ pub struct EybondCfg {
     /// Seconds from one QPIGS poll to the next (fractions allowed).
     #[serde(default = "d_ey_poll")]
     pub poll: f64,
+    /// Send the UDP `set>server` redirect. Off when the stick's cloud name is
+    /// pointed at Solarbox on the router (DNS): then its own cloud connection
+    /// comes here and it holds no second one.
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub redirect: bool,
 }
+fn d_true() -> bool { true }
+fn is_true(b: &bool) -> bool { *b }
 impl EybondCfg {
     pub fn new(stick: &str) -> Self {
-        EybondCfg { stick: stick.to_string(), port: d_ey_port(), advertise: None, poll: d_ey_poll() }
+        EybondCfg { stick: stick.to_string(), port: d_ey_port(), advertise: None, poll: d_ey_poll(), redirect: true }
     }
 }
 fn d_ey_port() -> u16 { 502 }
