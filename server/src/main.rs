@@ -323,9 +323,11 @@ async fn main() {
         .route("/api/telegram/chats/:id", axum::routing::delete(tg_chat_del))
         .route("/api/files/:name", axum::routing::put(files::put).delete(files::delete))
         .route("/healthz", get(|| async { "ok" }))
-        .route("/", get(|State(st): State<AppState>| async move { files::serve(&st, "index.html") }))
+        .route("/", get(|State(st): State<AppState>, h: HeaderMap| async move { files::serve(&st, "index.html", &h) }))
         .route("/*path", get(asset))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::gate))
+        // gzip for pages and JSON (the live stream is left alone by the default predicate)
+        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -823,8 +825,8 @@ async fn series(State(st): State<AppState>, Query(q): Query<SeriesQ>) -> Respons
 
 // ---- static dashboard (volume overrides, then embedded) -------------------
 
-async fn asset(State(st): State<AppState>, Path(path): Path<String>) -> Response {
-    files::serve(&st, &path)
+async fn asset(State(st): State<AppState>, Path(path): Path<String>, h: HeaderMap) -> Response {
+    files::serve(&st, &path, &h)
 }
 
 async fn shutdown() {

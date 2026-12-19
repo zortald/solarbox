@@ -244,8 +244,8 @@
 
   async function charts(redrawOnly) {
     const [from, to] = PERIODS[period][1]();
-    if (!redrawOnly || CHART.some((c) => !hidden.has(c.k) && !cache[c.k])) {
-      if (redrawOnly !== true && Date.now() - chartsAt < 60000) return;
+    const due = Date.now() - chartsAt >= 60000 || CHART.some((c) => !hidden.has(c.k) && !cache[c.k]);
+    if (due && redrawOnly !== true || redrawOnly === true && CHART.some((c) => !hidden.has(c.k) && !cache[c.k])) {
       chartsAt = Date.now();
       // Only fetch what's shown; hidden series aren't loaded at all.
       await Promise.all(CHART.filter((c) => !hidden.has(c.k)).map(async (c) => {
@@ -253,6 +253,15 @@
         catch (e) { cache[c.k] = { ts: [], v: [] }; }
       }));
       for (const c of CHART) if (hidden.has(c.k)) delete cache[c.k];
+    }
+    // Between fetches (once a minute) the lines grow from the live stream, no
+    // requests: the newest packet is added when it is a step past the last point.
+    const step = Math.max(1, (to - from) / 500);
+    for (const c of CHART) {
+      const s = cache[c.k]; if (!s || hidden.has(c.k)) continue;
+      const t = SB.T[c.d], x = SB.L[c.d]?.[c.m];
+      if (!t || x == null || !isFinite(x)) continue;
+      if (t - (s.ts.length ? s.ts[s.ts.length - 1] : -Infinity) >= step) { s.ts.push(t); s.v.push(x); }
     }
     const outages = (out_()?.items || []).map((o) => ({ from: o.start, to: o.end ?? Math.floor(Date.now() / 1000) }));
     Plot($('#fc-chart'), {

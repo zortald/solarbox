@@ -33,19 +33,20 @@ fn valid_name(n: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Serve a UI file: volume override first, then the embedded copy.
-pub fn serve(st: &AppState, path: &str) -> Response {
+/// Serve a UI file: volume override first, then the embedded copy. Each
+/// carries an ETag, so a reload asks «changed?» and gets a bodiless 304
+/// instead of the whole file again (it matters on a slow mobile link).
+pub fn serve(st: &AppState, path: &str, req: &axum::http::HeaderMap) -> Response {
+    let data = if valid_name(path) { std::fs::read(st.static_dir.join(path)).ok() } else { None }
+        .or_else(|| Assets::get(path).map(|f| f.data.into_owned()));
+    let Some(data) = data else { return (StatusCode::NOT_FOUND, "not found").into_response() };
+    use md5::Digest;
+    let tag = format!("\"{:x}\"", md5::Md5::digest(&data));
+    if req.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == tag)) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response();
+    }
     let mime = mime_guess::from_path(path).first_or_octet_stream().as_ref().to_string();
-    let hdrs = [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache".to_string())];
-    if valid_name(path) {
-        if let Ok(data) = std::fs::read(st.static_dir.join(path)) {
-            return (hdrs, data).into_response();
-        }
-    }
-    match Assets::get(path) {
-        Some(f) => (hdrs, f.data.into_owned()).into_response(),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache".to_string()), (header::ETAG, tag)], data).into_response()
 }
 
 /// Which UI files exist and whether each is overridden on the volume.
