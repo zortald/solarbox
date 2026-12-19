@@ -17,6 +17,29 @@
   ];
   let built = false, loadColor = null;
 
+  // The battery bank: every pack (device bms, bms2, …) that reports. A pack
+  // that went quiet drops out instead of holding its last current.
+  const packNo = (d) => (d === 'bms' ? 1 : +d.slice(3));
+  function packs() {
+    const all = Object.keys(SB.L).filter((d) => /^bms\d*$/.test(d)).sort((a, b) => packNo(a) - packNo(b));
+    const live = all.filter((d) => fresh(d));
+    return live.length ? live : all;
+  }
+  const sum = (ps, k) => { let t, n = 0; for (const d of ps) { const x = v(d, k); if (x !== undefined) { t = (t ?? 0) + x; n++; } } return t; };
+  const max = (ps, k) => { let t; for (const d of ps) { const x = v(d, k); if (x !== undefined) t = t === undefined ? x : Math.max(t, x); } return t; };
+  const mean = (ps, k) => { const xs = ps.map((d) => v(d, k)).filter((x) => x !== undefined); return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : undefined; };
+  /** Bank totals: power and current add up; charge from remaining / full Ah. */
+  function bank() {
+    const ps = packs();
+    const full1 = (d) => v(d, 'fcc_ah') ?? (v(d, 'cap_ah') !== undefined && v(d, 'soc') ? v(d, 'cap_ah') / (v(d, 'soc') / 100) : undefined);
+    const fulls = ps.map(full1);
+    const full = fulls.every((x) => x !== undefined) && fulls.length ? fulls.reduce((a, b) => a + b, 0) : undefined;
+    const cap = sum(ps, 'cap_ah');
+    const soc = ps.length > 1 && full && cap !== undefined ? (cap / full) * 100 : mean(ps, 'soc');
+    return { ps, w: sum(ps, 'bms_w'), a: sum(ps, 'bms_a'), cap, full, soc, v: mean(ps, 'bms_v'),
+      t1: max(ps, 't1'), tmos: max(ps, 't_mos'), delta: max(ps, 'cell_delta') };
+  }
+
   const T = (id, x, y, cls, anchor = 'middle', txt = '') => `<text id="${id}" x="${x}" y="${y}" class="${cls}" text-anchor="${anchor}">${txt}</text>`;
   const box = (id, x, y, col) => `<rect id="fb-${id}" x="${x}" y="${y}" width="84" height="32" rx="8" class="fbox" style="stroke:${col}"/>` + T('fv-' + id, x + 42, y + 21, 'fv');
 
@@ -118,7 +141,7 @@
 
   function power() {
     const pv = v('inverter', 'pv_w') ?? 0, load = v('inverter', 'ac_out_w') ?? 0;
-    let batt = v('bms', 'bms_w');
+    let batt = bank().w;
     if (batt === undefined) {
       const bv = v('inverter', 'batt_v'), c = v('inverter', 'batt_chg_a'), d = v('inverter', 'batt_dis_a');
       batt = bv !== undefined ? bv * ((c ?? 0) - (d ?? 0)) : 0;
@@ -158,12 +181,13 @@
     houseColours(p);
     set('fe-load', kwh(E.load));
     // battery
-    const soc = v('bms', 'soc'), cap = v('bms', 'cap_ah'), bv = v('bms', 'bms_v') ?? v('inverter', 'batt_v');
-    const a = v('bms', 'bms_a');
+    const B = bank();
+    const soc = B.soc, cap = B.cap, bv = B.v ?? v('inverter', 'batt_v');
+    const a = B.a;
     // full capacity straight from the BMS; from remaining/SOC only as a fallback
-    const full = v('bms', 'fcc_ah') ?? (cap !== undefined && soc ? cap / (soc / 100) : undefined);
+    const full = B.full;
     set('fv-batt', W(Math.abs(p.batt)));
-    set('fb-temp', v('bms', 't1') !== undefined ? num(v('bms', 't1'), 0) + '°' : '');
+    set('fb-temp', B.t1 !== undefined ? num(B.t1, 0) + '°' : '');
     set('fe-chg', kwh(E.chg));
     set('fe-dis', kwh(E.dis));
     set('fb-kwh', cap !== undefined && bv ? (cap * bv / 1000).toFixed(2) + ' kWh' : '');
@@ -184,14 +208,22 @@
     dash('batt', p.batt, p.batt > 0); // drawn battery→inverter; charging flows the other way
     document.getElementById('flow-svg').classList.toggle('stale', !fresh('inverter'));
 
+    const many = B.ps.length > 1;
     const rows = [
-      ['АКБ по BMS / инвертору', num(v('bms', 'bms_v'), 2) + ' / ' + num(v('inverter', 'batt_v'), 2) + ' В'],
-      ['Ток АКБ', num(a, 1) + ' А'],
-      ['Остаток', num(cap, 0) + ' Ач'],
-      ['Разброс ячеек', v('bms', 'cell_delta') !== undefined ? num(v('bms', 'cell_delta') * 1000, 0) + ' мВ' : '—'],
-      ['Темп. АКБ / MOS', num(v('bms', 't1'), 1) + ' / ' + num(v('bms', 't_mos'), 1) + ' °C'],
+      ['АКБ по BMS / инвертору', num(B.v, 2) + ' / ' + num(v('inverter', 'batt_v'), 2) + ' В'],
+      [many ? 'Ток банка' : 'Ток АКБ', num(a, 1) + ' А'],
+      ['Остаток', num(cap, 0) + (full ? ' из ' + num(full, 0) : '') + ' Ач'],
+      [many ? 'Разброс ячеек (худший)' : 'Разброс ячеек', B.delta !== undefined ? num(B.delta * 1000, 0) + ' мВ' : '—'],
+      ['Темп. АКБ / MOS', num(B.t1, 1) + ' / ' + num(B.tmos, 1) + ' °C'],
       ['Заряд / разряд (инв.)', num(v('inverter', 'batt_chg_a'), 0) + ' / ' + num(v('inverter', 'batt_dis_a'), 0) + ' А'],
     ];
+    // one line per pack of the bank
+    if (many) for (const d of B.ps) {
+      const dl = v(d, 'cell_delta');
+      rows.push([`АКБ ${packNo(d)}${fresh(d) ? '' : ' (нет связи)'}`,
+        `${num(v(d, 'soc'), 0)} % · ${num(v(d, 'bms_v'), 2)} В · ${num(v(d, 'bms_a'), 1)} А · ${num(v(d, 'bms_w'), 0)} Вт` +
+        (dl !== undefined ? ` · Δ ${num(dl * 1000, 0)} мВ` : '')]);
+    }
     $('#flow-facts').innerHTML = rows.map(([k, x]) => `<div><span>${k}</span><b>${x}</b></div>`).join('');  }
 
   // Outage data comes from outages.js (shared with the «Отключения» page).
@@ -211,12 +243,29 @@
   }
 
   // ---- one combined chart; legend checkboxes hide series (remembered) ----
-  const CHART = [
-    { k: 'pv', d: 'inverter', m: 'pv_w', label: 'Солнце', unit: 'Вт', color: '#f5b041' },
-    { k: 'load', d: 'inverter', m: 'ac_out_w', label: 'Дом', unit: 'Вт', color: '#ff9eb5' },
-    { k: 'batt', d: 'bms', m: 'bms_w', label: 'АКБ ±', unit: 'Вт', color: '#3fb950' },
-    { k: 'soc', d: 'bms', m: 'soc', label: 'Заряд АКБ', unit: '%', color: '#56d4dd', axis: 'right', fixed: [0, 100] },
-  ];
+  // Battery lines per pack of the bank; one pack keeps the plain names.
+  const PACK_COL = [['#3fb950', '#56d4dd'], ['#a371f7', '#d2a8ff'], ['#2ea043', '#39c5cf'], ['#8957e5', '#bc8cff']];
+  let CHART = [], chartPacks = '';
+  function chartList() {
+    const ps = packs().length ? packs() : ['bms'];
+    const key = ps.join(',');
+    if (key === chartPacks) return false;
+    chartPacks = key;
+    const one = ps.length === 1;
+    CHART = [
+      { k: 'pv', d: 'inverter', m: 'pv_w', label: 'Солнце', unit: 'Вт', color: '#f5b041' },
+      { k: 'load', d: 'inverter', m: 'ac_out_w', label: 'Дом', unit: 'Вт', color: '#ff9eb5' },
+      ...ps.flatMap((d, i) => {
+        const n = packNo(d), sfx = n === 1 ? '' : String(n), [cw, cs] = PACK_COL[i % PACK_COL.length];
+        return [
+          { k: 'batt' + sfx, d, m: 'bms_w', label: one ? 'АКБ ±' : `АКБ ${n} ±`, unit: 'Вт', color: cw },
+          { k: 'soc' + sfx, d, m: 'soc', label: one ? 'Заряд АКБ' : `Заряд АКБ ${n}`, unit: '%', color: cs, axis: 'right', fixed: [0, 100] },
+        ];
+      }),
+    ];
+    return true;
+  }
+  chartList();
   const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
   const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
   let period = load('sbFlowPeriod', 'today');
@@ -286,7 +335,11 @@
   window.addEventListener('resize', () => { clearTimeout(resized); resized = setTimeout(() => { if (!$('#page-flow').hidden) { chartsAt = 0; charts(); } }, 200); });
 
   page('flow', {
-    show() { controls(); chartsAt = 0; todayAt = 0; SB.modes.refresh(true); },
-    async tick() { render(); SB.modes.refresh(); await energy(); await SB.outages.refresh(); render(); charts(); },
+    show() { chartList(); controls(); chartsAt = 0; todayAt = 0; SB.modes.refresh(true); },
+    async tick() {
+      render(); SB.modes.refresh(); await energy(); await SB.outages.refresh(); render();
+      if (chartList()) { controls(); chartsAt = 0; }
+      charts();
+    },
   });
 })();

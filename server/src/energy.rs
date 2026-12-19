@@ -28,13 +28,19 @@ const EXT: [(&str, &str, &str, bool); 4] = [
 
 #[derive(Default)]
 struct S {
-    latest: HashMap<&'static str, f64>,        // pv_w, ac_out_w, bms_w, grid_v
-    last: HashMap<&'static str, (i64, f64)>,   // integrated stream → (ts, watts)
+    latest: HashMap<&'static str, f64>,        // pv_w, ac_out_w, grid_v
+    packs: HashMap<String, f64>,               // battery bank: bms_w per pack (bms, bms2, …)
+    last: HashMap<String, (i64, f64)>,         // integrated stream → (ts, watts)
     ext: HashMap<(String, &'static str), f64>, // (day, key) → extreme so far
 }
 
 pub struct Energy {
     s: Mutex<S>,
+}
+
+/// A battery pack of the bank: device "bms", "bms2", "bms3", …
+pub fn is_pack(d: &str) -> bool {
+    d == "bms" || d.strip_prefix("bms").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
@@ -69,7 +75,7 @@ impl Energy {
     /// Feed one packet; returns watt-hours added per (day, local hour, key).
     pub fn feed(&self, device: &str, ts: i64, metrics: &HashMap<String, f64>, tz: &Tz) -> Vec<Delta> {
         let mut s = self.s.lock().unwrap();
-        let mut streams: Vec<(&'static str, f64)> = Vec::new();
+        let mut streams: Vec<(String, f64)> = Vec::new();
         let take = |s: &mut S, name: &'static str| {
             if let Some(v) = metrics.get(name).filter(|v| v.is_finite()) {
                 s.latest.insert(name, *v);
@@ -83,24 +89,28 @@ impl Energy {
                 let pv = take(&mut s, "pv_w");
                 let load = take(&mut s, "ac_out_w");
                 take(&mut s, "grid_v");
-                if pv { streams.push(("pv", s.latest["pv_w"])); }
-                if load { streams.push(("load", s.latest["ac_out_w"])); }
+                if pv { streams.push(("pv".into(), s.latest["pv_w"])); }
+                if load { streams.push(("load".into(), s.latest["ac_out_w"])); }
                 if load {
                     let g = s.latest.get("ac_out_w").copied().unwrap_or(0.0)
-                        + s.latest.get("bms_w").copied().unwrap_or(0.0)
+                        + s.packs.values().sum::<f64>()
                         - s.latest.get("pv_w").copied().unwrap_or(0.0);
                     let up = s.latest.get("grid_v").is_some_and(|v| *v > 150.0);
-                    streams.push(("grid", if up && g > GRID_MIN_W { g } else { 0.0 }));
+                    streams.push(("grid".into(), if up && g > GRID_MIN_W { g } else { 0.0 }));
                 }
             }
-            "bms" => {
-                if take(&mut s, "bms_w") { streams.push(("batt", s.latest["bms_w"])); }
+            d if is_pack(d) => {
+                // every pack of the bank is its own stream; charge/discharge add up
+                if let Some(v) = metrics.get("bms_w").filter(|v| v.is_finite()) {
+                    s.packs.insert(d.to_string(), *v);
+                    streams.push((format!("batt:{d}"), *v));
+                }
             }
             _ => {}
         }
         let mut out = Vec::new();
         for (stream, p) in streams {
-            if let Some((t0, p0)) = s.last.insert(stream, (ts, p)) {
+            if let Some((t0, p0)) = s.last.insert(stream.clone(), (ts, p)) {
                 let dt = ts - t0;
                 if dt <= 0 || dt > MAX_GAP_S {
                     continue;
@@ -108,10 +118,13 @@ impl Energy {
                 let wh = p0 * dt as f64 / 3600.0;
                 let day = tz.day(t0);
                 let hour = (tz.minute_of_day(t0) / 60) as u8;
-                match stream {
-                    "batt" if wh > 0.0 => out.push((day, hour, "chg", wh)),
-                    "batt" => out.push((day, hour, "dis", -wh)),
-                    k => out.push((day, hour, k, wh.max(0.0))),
+                match stream.as_str() {
+                    b if b.starts_with("batt") && wh > 0.0 => out.push((day, hour, "chg", wh)),
+                    b if b.starts_with("batt") => out.push((day, hour, "dis", -wh)),
+                    "pv" => out.push((day, hour, "pv", wh.max(0.0))),
+                    "load" => out.push((day, hour, "load", wh.max(0.0))),
+                    "grid" => out.push((day, hour, "grid", wh.max(0.0))),
+                    _ => {}
                 }
             }
         }
@@ -231,7 +244,7 @@ fn history(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, f64)
     let mut st = conn.prepare(
         "SELECT p.ts, m.device, m.metric, p.v FROM points p JOIN metrics m ON m.id = p.mid
          WHERE (m.device = 'inverter' AND m.metric IN ('pv_w', 'ac_out_w', 'grid_v'))
-            OR (m.device = 'bms' AND m.metric = 'bms_w')",
+            OR ((m.device = 'bms' OR m.device GLOB 'bms[0-9]*') AND m.metric = 'bms_w')",
     )?;
     let mut ev: Vec<(i64, String, String, f64)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as f64 / 1000.0)))?.collect::<rusqlite::Result<_>>()?;
@@ -460,6 +473,29 @@ mod tests {
         near("dis", 400.0);
         near("grid", 100.0);
         assert_eq!(total.get("chg"), None);
+    }
+
+    #[test]
+    fn a_bank_of_packs_adds_up() {
+        let e = Energy::new();
+        let tz = Tz::default();
+        let t0 = days_from_civil(2026, 7, 1) * 86_400;
+        let mut total = HashMap::<&str, f64>::new();
+        for i in 0..=720 {
+            // two packs −300 W and −200 W, 1 kW load, 200 W PV → grid ≈ 300 W
+            let ts = t0 + i * 5;
+            for (dev, m) in [pk("bms", "bms_w", -300.0), pk("bms2", "bms_w", -200.0), {
+                let mut m = HashMap::new();
+                m.insert("pv_w".into(), 200.0); m.insert("ac_out_w".into(), 1000.0); m.insert("grid_v".into(), 230.0);
+                ("inverter".to_string(), m)
+            }] {
+                for (_, _, k, wh) in e.feed(&dev, ts, &m, &tz) { *total.entry(k).or_default() += wh; }
+            }
+        }
+        let near = |k: &str, want: f64| assert!((total.get(k).copied().unwrap_or(0.0) - want).abs() < 1.0, "{k}: {:?}", total.get(k));
+        near("dis", 500.0);
+        near("grid", 300.0);
+        assert!(is_pack("bms") && is_pack("bms2") && is_pack("bms10") && !is_pack("bmsx") && !is_pack("bms_board"));
     }
 
     #[test]
