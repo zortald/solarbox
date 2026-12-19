@@ -220,7 +220,16 @@ mod bluez {
                 let mac = list[0].mac.to_uppercase();
                 let dev = device_name(&list[0], 0);
                 let t = Instant::now();
-                let r = read_once(&conn, &st, &mac, true, |m| record(&st, &mac, &dev, &m, t.elapsed().as_millis() as u64)).await;
+                // JK sends ≈2.5 cell frames a second; one a second is plenty
+                let mut kept: Option<Instant> = None;
+                let r = read_once(&conn, &st, &mac, true, |m| {
+                    if kept.is_some_and(|k| k.elapsed() < Duration::from_millis(950)) {
+                        return;
+                    }
+                    kept = Some(Instant::now());
+                    record(&st, &mac, &dev, &m, t.elapsed().as_millis() as u64)
+                })
+                .await;
                 disconnect(&conn, &mac).await;
                 if let Err(e) = r {
                     failed(&st, &mac, &dev, e);
@@ -273,6 +282,11 @@ mod bluez {
         s.took_ms = None;
     }
 
+    /// Every BlueZ call gets a limit: on a weak link a call can hang for good.
+    async fn within<T>(secs: u64, what: &str, f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+        timeout(Duration::from_secs(secs), f).await.unwrap_or_else(|_| Err(format!("{what}: нет ответа {secs} с")))
+    }
+
     fn dev_path(mac: &str) -> String {
         format!("{ADAPTER}/dev_{}", mac.replace(':', "_"))
     }
@@ -308,7 +322,7 @@ mod bluez {
         let ad = proxy(c, ADAPTER.into(), "org.bluez.Adapter1").await?;
         let filter: HashMap<&str, Value> = HashMap::from([("Transport", Value::from("le"))]);
         let _ = ad.call_method("SetDiscoveryFilter", &(filter,)).await;
-        let _ = ad.call_method("StartDiscovery", &()).await;
+        let _ = timeout(Duration::from_secs(10), ad.call_method("StartDiscovery", &())).await;
         let mut found = false;
         for _ in 0..30 {
             sleep(Duration::from_millis(500)).await;
@@ -317,7 +331,7 @@ mod bluez {
                 break;
             }
         }
-        let _ = ad.call_method("StopDiscovery", &()).await;
+        let _ = timeout(Duration::from_secs(10), ad.call_method("StopDiscovery", &())).await;
         if found { Ok(()) } else { Err("не виден по Bluetooth".into()) }
     }
 
@@ -336,16 +350,17 @@ mod bluez {
     /// One session: connect, ask, take cell frames. `hold`: keep taking them
     /// until the link goes quiet; otherwise return after the first one.
     async fn read_once(c: &Connection, st: &AppState, mac: &str, hold: bool, mut on_cells: impl FnMut(HashMap<String, f64>)) -> Result<(), String> {
-        ensure_known(c, mac).await?;
+        within(25, "поиск", ensure_known(c, mac)).await?;
         let path = dev_path(mac);
         let d = proxy(c, path.clone(), "org.bluez.Device1").await?;
         if let Ok(r) = d.get_property::<i16>("RSSI").await {
             st.jkble.bms.lock().unwrap().entry(mac.to_string()).or_default().rssi = Some(r);
         }
         // a just-closed link can make the first attempt abort: one more try
-        if let Err(e) = d.call_method("Connect", &()).await {
+        let connect = || within(30, "подключение", async { d.call_method("Connect", &()).await.map(|_| ()).map_err(|e| format!("подключение: {e}")) });
+        if let Err(e) = connect().await {
             sleep(Duration::from_millis(1500)).await;
-            d.call_method("Connect", &()).await.map_err(|e2| format!("подключение: {e2} (до этого: {e})"))?;
+            connect().await.map_err(|e2| format!("{e2} (до этого: {e})"))?;
         }
         let mut resolved = false;
         for _ in 0..60 {
@@ -370,19 +385,19 @@ mod bluez {
             .build().await.map_err(|e| e.to_string())?;
         let mut changes = props.receive_properties_changed().await.map_err(|e| e.to_string())?;
         let gatt = proxy(c, ch.to_string(), "org.bluez.GattCharacteristic1").await?;
-        gatt.call_method("StartNotify", &()).await.map_err(|e| format!("уведомления: {e}"))?;
+        within(10, "уведомления", async { gatt.call_method("StartNotify", &()).await.map(|_| ()).map_err(|e| format!("уведомления: {e}")) }).await?;
         // Write Command only: a Write Request makes JK hang up.
         let opts: HashMap<&str, Value> = HashMap::from([("type", Value::from("command"))]);
         // 0x97 opens every session: without it JK ignores 0x96. The cells are
         // asked for once its info frame is in (or after a pause).
-        gatt.call_method("WriteValue", &(request(0x97), opts.clone())).await.map_err(|e| format!("запрос 0x97: {e}"))?;
+        within(10, "запрос 0x97", async { gatt.call_method("WriteValue", &(request(0x97), opts.clone())).await.map(|_| ()).map_err(|e| format!("запрос 0x97: {e}")) }).await?;
         let mut asm = Assembler::default();
         let mut asked_cells = false;
         let mut deadline = Instant::now() + Duration::from_secs(15);
         let mut nudge = Instant::now() + Duration::from_millis(2000);
         loop {
             if !asked_cells && Instant::now() >= nudge {
-                gatt.call_method("WriteValue", &(request(0x96), opts.clone())).await.map_err(|e| format!("запрос 0x96: {e}"))?;
+                within(10, "запрос 0x96", async { gatt.call_method("WriteValue", &(request(0x96), opts.clone())).await.map(|_| ()).map_err(|e| format!("запрос 0x96: {e}")) }).await?;
                 asked_cells = true;
                 nudge = Instant::now() + Duration::from_secs(5);
             }

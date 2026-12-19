@@ -130,7 +130,9 @@ const SB = (() => {
 
   // Live push: the server re-sends every packet a board posts; merge it in and
   // redraw (coalesced). /api/latest polling stays as a slow safety net.
-  let live = false, redraw = null;
+  // Packets come several a second (inverter + BMS); the page redraws at most
+  // once a second, so buttons aren't replaced under a finger.
+  let live = false, redraw = null, drawnAt = 0;
   function stream() {
     const es = new EventSource('/api/stream');
     es.onopen = () => { live = true; renderStatus(); };
@@ -139,8 +141,9 @@ const SB = (() => {
       const d = (L[p.device] ||= {});
       Object.assign(d, p.metrics);
       if (!T[p.device] || p.ts > T[p.device]) T[p.device] = p.ts;
-      clearTimeout(redraw);
-      redraw = setTimeout(() => { renderStatus(); pages[current]?.tick?.(); }, 150);
+      if (redraw) return;
+      redraw = setTimeout(() => { redraw = null; drawnAt = Date.now(); renderStatus(); pages[current]?.tick?.(); },
+        Math.max(150, 1000 - (Date.now() - drawnAt)));
     };
     es.onerror = () => { live = false; renderStatus(); }; // EventSource reconnects by itself
   }
