@@ -4,7 +4,10 @@
   const { $, api, page, esc } = SB;
   const META = {
     // inverter
-    ac_out_w: { label: 'Нагрузка', unit: 'Вт', color: '#4ea3ff' },
+    ac_out_w: { label: 'Нагрузка', unit: 'Вт', color: '#ff9eb5' },
+    ac_out_va: { label: 'Нагрузка полная', unit: 'ВА', color: '#db61a2' },
+    out_hz: { label: 'Частота на выходе', unit: 'Гц', color: '#9aa5b1' },
+    pv_a: { label: 'Ток PV', unit: 'А', color: '#e3b341' },
     pv_w: { label: 'Солнце', unit: 'Вт', color: '#f5b041' },
     pv_v: { label: 'Напряжение PV', unit: 'В', color: '#e3b341' },
     grid_v: { label: 'Сеть', unit: 'В', color: '#9aa5b1' },
@@ -96,8 +99,10 @@
       ]]);
     }
     out.push(['inv', 'Инвертор', [
+      { title: 'Нагрузка', unit: 'Вт', lines: [line('inverter', 'ac_out_w', 'Вт', '#ff9eb5'), ...(has('inverter', 'ac_out_va') ? [line('inverter', 'ac_out_va', 'ВА (полная)', '#db61a2')] : [])] },
       { title: 'Солнце', unit: 'Вт', lines: [line('inverter', 'pv_w', 'Солнце', '#f5b041')] },
       { title: 'Напряжение PV', unit: 'В', lines: [line('inverter', 'pv_v', 'PV')] },
+      { title: 'Ток PV', unit: 'А', lines: [line('inverter', 'pv_a', 'PV')] },
       { title: 'Сеть и выход', unit: 'В', lines: [line('inverter', 'grid_v', 'Сеть', '#4ea3ff'), line('inverter', 'out_v', 'Выход', '#ff9eb5')] },
       { title: 'Загрузка инвертора', unit: '%', lines: [line('inverter', 'load_pct', 'Загрузка')] },
       { title: 'АКБ по инвертору', unit: 'В', lines: [line('inverter', 'batt_v', 'Напряжение')] },
