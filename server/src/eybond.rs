@@ -292,7 +292,13 @@ impl Conn {
                 Err(e) => return Err(e),
             };
             if rid == id && p.get(..2) == payload.get(..2) {
+                if trace() {
+                    eprintln!("[eybond] frame id {rid:02x} ← ours ({} B): {}", p.len(), show(&p));
+                }
                 return Ok(p);
+            }
+            if trace() {
+                eprintln!("[eybond] frame id {rid:02x} NOT OURS (waiting for {id:02x}, {} B): {}", p.len(), show(&p));
             }
             // the stick's own periodic uploads and stale answers are skipped
         }
@@ -312,6 +318,13 @@ impl Conn {
         }
         pi30_text(&r?)
     }
+}
+
+/// A payload for the trace log: hex head, then the ASCII it carries.
+fn show(p: &[u8]) -> String {
+    let hex: String = p.iter().take(6).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let txt: String = p.iter().skip(2).take(60).map(|b| if (32..127).contains(b) { *b as char } else { '.' }).collect();
+    format!("{hex} | {txt}")
 }
 
 /// `SOLARBOX_EYBOND_TRACE=1`: log how long every command takes.
@@ -344,6 +357,45 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u32) {
 }
 
 async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32) -> String {
+    // Diagnostic: SOLARBOX_EYBOND_STRICT=<s> — one QPIGS at a time, wait for the
+    // stick's own answer (data, NAK or its empty frame) up to 10 s, never reconnect.
+    if let Some(secs) = std::env::var("SOLARBOX_EYBOND_STRICT").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut ka = Instant::now();
+        while Instant::now() < until {
+            if ka.elapsed() > Duration::from_secs(25) {
+                let t = Instant::now();
+                let r = c.request_within(&timesync(now()), Duration::from_secs(10)).await;
+                eprintln!("[eybond] strict FF01 {} ms {}", t.elapsed().as_millis(), if r.is_ok() { "ok" } else { "MISS" });
+                ka = Instant::now();
+            }
+            let t = Instant::now();
+            let r = c.request_within(&pi30_payload("QPIGS"), Duration::from_secs(10)).await;
+            let what = match &r {
+                Ok(p) if p.len() > 100 => "data".to_string(),
+                Ok(p) if p.len() <= 2 => "EMPTY".to_string(),
+                Ok(p) => format!("short {}: {}", p.len(), show(p)),
+                Err(e) => format!("ERR {e}"),
+            };
+            eprintln!("[eybond] strict QPIGS {} ms {what}", t.elapsed().as_millis());
+            if matches!(&r, Err(e) if e == "стик закрыл соединение") {
+                return "strict: closed".into();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        return "strict done".into();
+    }
+    // Diagnostic: SOLARBOX_EYBOND_LISTEN=<s> — say nothing, log what the stick sends by itself.
+    if let Some(secs) = std::env::var("SOLARBOX_EYBOND_LISTEN").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        eprintln!("[eybond] listening silently for {secs} s");
+        loop {
+            match c.frame(until).await {
+                Ok((id, p)) => eprintln!("[eybond] unsolicited id {id:02x} ({} B): {}", p.len(), show(&p)),
+                Err(e) => return format!("listen ended: {e}"),
+            }
+        }
+    }
     // A reconnect must cost as little as possible (this stick needs many):
     // what is already known is not asked again, the readings come first.
     let known = st.eybond.snapshot();
