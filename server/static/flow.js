@@ -67,15 +67,18 @@
         T('fl-dis', 194, 395, 'flab', 'end', 'Разряд сегодня') + T('fe-dis', 194, 416, 'fe', 'end') + bank;
     }
     const xs = packX(n);
-    // split: trunk down from the bank box, a bus, a drop to each pack
-    let g = `<path d="M250 310 V326 M${xs[0]} 326 H${xs[n - 1]}" class="fline" style="stroke:${C.batt}"/>`;
+    // a smooth branch from the bank box down to each pack, each with its own
+    // moving dashes (drawn box → pack: forward = charging)
+    let g = '';
     xs.forEach((cx, i) => {
-      g += `<path d="M${cx} 326 V339" class="fline" style="stroke:${C.batt}"/>` + levels(cx - 22, 346, 'pl' + i) +
+      const d = `M250 310 C250 328 ${cx} 320 ${cx} 339`;
+      g += `<path d="${d}" class="fline" style="stroke:${C.batt}"/><path d="${d}" class="fdash" id="fd-pk${i}" style="stroke:${C.batt}"/>` +
+        levels(cx - 22, 346, 'pl' + i) +
         T('pk-soc' + i, cx, 446, 'fsoc', 'middle') + T('pk-w' + i, cx, 464, 'fs', 'middle');
     });
     // bank totals right of the last pack, today's energy left of the first
     const rx = xs[n - 1] + 32, lx = xs[0] - 32;
-    return g + T('fb-temp', 236, 322, 'fs', 'end') +
+    return g + T('fb-temp', 300, 300, 'fs', 'start') +
       T('fl-chg', lx, 352, 'flab', 'end', 'Заряд сегодня') + T('fe-chg', lx, 373, 'fe', 'end') +
       T('fl-dis', lx, 395, 'flab', 'end', 'Разряд сегодня') + T('fe-dis', lx, 416, 'fe', 'end') +
       T('fb-kwh', rx, 352, 'fs', 'start') + T('fb-soc', rx, 376, 'fsoc', 'start') +
@@ -114,6 +117,8 @@
       // battery: one icon, or one per pack of the bank under a split line
       box('batt', 208, 278, C.batt) + battIcons(n);
     document.getElementById('flow-svg').setAttribute('viewBox', n > 1 ? '0 50 500 420' : '0 50 500 380');
+    // with branches the trunk ends at the bank box
+    if (n > 1) for (const id of ['fl-battl', 'fd-batt']) document.getElementById(id).setAttribute('d', 'M250 310 V245');
     builtPacks = n;
     built = true;
     loadColor = null;
@@ -126,7 +131,7 @@
     e.classList.toggle('rev', !!reverse);
     const sp = Math.abs(watts) > 1500 ? 'f3' : Math.abs(watts) > 400 ? 'f2' : 'f1';
     if (!e.classList.contains(sp)) { e.classList.remove('f1', 'f2', 'f3'); e.classList.add(sp); }
-    document.getElementById('fb-' + id).classList.toggle('idle', !on);
+    document.getElementById('fb-' + id)?.classList.toggle('idle', !on);
   }
   const W = (x) => (Math.abs(x) >= 10000 ? (x / 1000).toFixed(1) + ' kW' : num(x, 0) + ' W');
   const kwh = (x) => (x === undefined ? '—' : x.toFixed(1).replace('.', ',') + ' kWh');
@@ -231,6 +236,8 @@
     if (B.ps.length <= 1) fill('bl', soc);
     else B.ps.forEach((d, i) => {
       fill('pl' + i, v(d, 'soc'));
+      const pw = fresh(d) ? v(d, 'bms_w') ?? 0 : 0;
+      dash('pk' + i, pw, pw < 0);
       set('pk-soc' + i, v(d, 'soc') !== undefined ? num(v(d, 'soc'), 0) + '%' : '—');
       const w = v(d, 'bms_w'), t = v(d, 't1');
       set('pk-w' + i, (fresh(d) ? (w !== undefined ? W(Math.abs(w)) + (w > 5 ? ' ↓' : w < -5 ? ' ↑' : '') : '') : 'нет связи') + (t !== undefined && fresh(d) ? ' · ' + num(t, 0) + '°' : ''));
