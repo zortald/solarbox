@@ -62,9 +62,21 @@
     }));
   }
 
+  // A stick re-reads settings every 30 min; the button reads them now.
+  async function reread() {
+    if (!requireAdmin() || busy) return;
+    busy = true; $('#inv-reread').disabled = true; toast('Читаю настройки инвертора…');
+    try { S = (await api('/api/inverter/reread', { method: 'POST' })).state; toast('Настройки перечитаны'); }
+    catch (e) { toast('Не получилось: ' + e.message, true); }
+    finally { busy = false; $('#inv-reread').disabled = false; render(); }
+  }
+
   function render() {
-    $('#inv-mode').textContent = !S?.ok ? 'нет связи с платой' : (S.mode_text || '—');
-    if (!S?.settings?.length) { $('#inv-raw').textContent = !S?.ok ? 'нет связи с платой' : 'QPIRI ещё не прочитан'; return; }
+    if ($('#inv-reread')) $('#inv-reread').onclick = reread;
+    const age = S?.read_at ? Math.round(Date.now() / 1000 - S.read_at) : null;
+    $('#inv-readat').textContent = age == null ? '' : `Прочитаны ${age < 90 ? 'только что' : SB.ago(age)}. `;
+    $('#inv-mode').textContent = !S?.ok ? 'нет связи с инвертором' : (S.mode_text || '—');
+    if (!S?.settings?.length) { $('#inv-raw').textContent = !S?.ok ? 'нет связи с инвертором' : 'настройки ещё не прочитаны — «Перечитать настройки»'; return; }
     const shape = S.settings.map((d) => d.id).join() + '|' + S.flags.map((f) => f.id).join();
     if (built !== shape) { build(); built = shape; }
     document.querySelectorAll('[data-pr]').forEach((b) => b.classList.toggle('on', S.output_priority === b.dataset.pr));

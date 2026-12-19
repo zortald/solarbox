@@ -168,6 +168,8 @@ fn text(s: &Setting, v: &str) -> String {
 /// What the board reports, raw.
 #[derive(Default, Clone)]
 struct Raw {
+    /// When the settings were read (stick only; a board is read live).
+    read_at: Option<i64>,
     qpiri: Option<String>,
     qflag: Option<String>,
     mode: Option<String>,
@@ -194,7 +196,7 @@ async fn read(st: &AppState, brief: bool) -> Raw {
         e(format!("switch/{P}{}", OUT[2].1)),
         opt(format!("switch/{P}pv_power_balance")),
     );
-    Raw { qpiri: s(qpiri), qflag: s(qflag), mode: s(mode), out: [b(o0), b(o1), b(o2)], pv_balance: b(pvb) }
+    Raw { qpiri: s(qpiri), qflag: s(qflag), mode: s(mode), out: [b(o0), b(o1), b(o2)], pv_balance: b(pvb), read_at: Some(crate::now()) }
 }
 
 /// The same picture from the stick's last QPIRI / QFLAG / QMOD. Output
@@ -208,7 +210,7 @@ fn from_stick(s: &eybond::Snapshot) -> Raw {
     let qpiri = pick(&s.qpiri);
     let pop = qpiri.as_deref().map(fields).and_then(|q| q.get(16).and_then(|x| x.parse::<usize>().ok()));
     let out = std::array::from_fn(|i| pop.map(|p| p == i));
-    Raw { qpiri, qflag: pick(&s.qflag), mode: pick(&s.mode), out, pv_balance: None }
+    Raw { qpiri, qflag: pick(&s.qflag), mode: pick(&s.mode), out, pv_balance: None, read_at: s.rated_at }
 }
 
 fn state(r: &Raw) -> Value {
@@ -245,6 +247,7 @@ fn state(r: &Raw) -> Value {
         "flags": FLAGS.iter().map(|(c, l)| json!({ "id": c.to_string(), "label": l, "on": fl.iter().find(|f| f.0 == *c).map(|f| f.1) })).collect::<Vec<_>>(),
         "pv_power_balance": r.pv_balance,
         "raw": { "qpiri": r.qpiri, "qflag": r.qflag },
+        "read_at": r.read_at,
     })
 }
 
@@ -257,6 +260,17 @@ pub struct GetQ {
 /// GET /api/inverter[?brief=1] — read from the board on request, as the page always did.
 pub async fn get(State(st): State<AppState>, axum::extract::Query(q): axum::extract::Query<GetQ>) -> Response {
     Json(state(&read(&st, q.brief.is_some()).await)).into_response()
+}
+
+/// POST /api/inverter/reread — read settings and mode now (the stick
+/// otherwise re-reads them every 30 minutes; a board is always read live).
+pub async fn reread(State(st): State<AppState>) -> Response {
+    if eybond::active(&st) {
+        if let Err(e) = eybond::command(&st, eybond::REREAD).await {
+            return bad(StatusCode::BAD_GATEWAY, e);
+        }
+    }
+    Json(json!({ "ok": true, "state": state(&read(&st, false).await) })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -419,7 +433,7 @@ mod tests {
 
     #[test]
     fn state_shape() {
-        let r = Raw { qpiri: Some(QPIRI.into()), qflag: Some("(EaDb".into()), mode: Some("B".into()), out: [Some(false), Some(false), Some(true)], pv_balance: Some(true) };
+        let r = Raw { qpiri: Some(QPIRI.into()), qflag: Some("(EaDb".into()), mode: Some("B".into()), out: [Some(false), Some(false), Some(true)], pv_balance: Some(true), read_at: None };
         let v = state(&r);
         assert_eq!(v["mode_text"], "От батареи");
         assert_eq!(v["output_priority"], "battery");

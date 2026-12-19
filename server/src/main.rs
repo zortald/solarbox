@@ -299,6 +299,7 @@ async fn main() {
         .route("/api/logout-all", post(auth::logout_all))
         .route("/api/me", get(auth::me))
         .route("/api/inverter", get(inverter::get).post(inverter::set))
+        .route("/api/inverter/reread", post(inverter::reread))
         .route("/api/bms", get(bms::get))
         .route("/api/bms/board", get(bms::board))
         .route("/api/bms/calibration", axum::routing::post(bms::set))
@@ -838,7 +839,8 @@ async fn timing(req: axum::extract::Request, next: axum::middleware::Next) -> Re
     let t = std::time::Instant::now();
     let r = next.run(req).await;
     let ms = t.elapsed().as_millis();
-    if (ms >= 300 || what.contains("/api/series")) && !what.contains("/api/stream") {
+    let phone = std::env::var("SOLARBOX_LOG_PHONE").is_ok() && (ua.contains("Android") || ua.contains("iPhone"));
+    if (ms >= 300 || phone || what.contains("/api/series")) && !what.contains("/api/stream") {
         let who = if ua.contains("Android") { "android" } else if ua.contains("iPhone") { "iphone" } else if ua.contains("Mac OS") { "mac" } else { "other" };
         eprintln!("[http] {what} -> {} in {ms} ms ({who})", r.status().as_u16());
     }

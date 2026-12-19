@@ -41,6 +41,8 @@ use tokio::{
 };
 
 const UDP_PORT: u16 = 58899;
+/// Not a PI30 command: «re-read settings and mode now».
+pub const REREAD: &str = "!reread";
 /// How often the redirect is repeated (the stick forgets it after a while).
 const REDIRECT_EVERY: Duration = Duration::from_secs(20);
 /// One request → its answer, including the inverter's own serial round trip.
@@ -48,10 +50,13 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 /// QPIGS answers in ≈0.86 s, QMOD/QPIWS faster.
 const QUICK_TIMEOUT: Duration = Duration::from_millis(2500);
 const KEEPALIVE_EVERY: i64 = 30;
-const RATED_EVERY: i64 = 300;
-const WARN_EVERY: i64 = 30;
+/// Every second only QPIGS (sun, house load…): in daylight the inverter skips
+/// commands, so its answers go to the readings. Settings are re-read rarely,
+/// on the «Перечитать» button and once after a change.
+const RATED_EVERY: i64 = 1800;
+const WARN_EVERY: i64 = 600;
 /// QMOD costs ≈0.4 s on the stick, QPIGS ≈0.86 s: the mode is asked less often.
-const MODE_EVERY: i64 = 5;
+const MODE_EVERY: i64 = 60;
 
 type Cmd = (String, oneshot::Sender<Result<String, String>>);
 
@@ -420,6 +425,20 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
             tokio::select! {
                 m = rx.recv() => {
                     let Some((cmd, back)) = m else { return "канал команд закрыт".into() };
+                    if cmd == REREAD {
+                        // settings and mode on request (the «Перечитать» button)
+                        let r = rated(st, c).await.map(|_| "ok".to_string());
+                        if r.is_ok() {
+                            last_rated = now();
+                            if let Ok(m) = c.pi30("QMOD").await {
+                                if m != "NAK" {
+                                    st.eybond.update(|s| s.mode = Some(m));
+                                }
+                            }
+                        }
+                        let _ = back.send(r);
+                        continue;
+                    }
                     let r = c.pi30(&cmd).await;
                     eprintln!("[eybond] command {cmd} → {}", match &r { Ok(t) => t.as_str(), Err(e) => e.as_str() });
                     let failed = r.as_ref().err().cloned();
