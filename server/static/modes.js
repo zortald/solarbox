@@ -18,7 +18,7 @@
     const out = S?.output_options || Object.entries(OUT_SHORT);
     const opts = chg?.options || [['0', 'Сначала сеть'], ['1', 'Сначала солнце'], ['2', 'Солнце + сеть'], ['3', 'Только солнце']];
     el.innerHTML = `<div class="ph"><h2>Режим работы</h2><a class="small" href="#inverter">Все настройки инвертора →</a></div>
-      <div class="mnow ${esc(S?.mode_kind || '')}">${S?.ok ? esc(S.mode_text || '—') : 'нет связи с платой инвертора'}</div>
+      <div class="mnow ${esc(S?.mode_kind || '')}">${S?.ok ? esc(S.mode_text || '—') : 'нет связи с инвертором'}</div>
       <div class="mrow"><span>Приоритет выхода</span><div class="seg">${out.map(([k]) => `<button class="btn adm${S?.output_priority === k ? ' on' : ''}" data-out="${k}">${OUT_SHORT[k] || k}</button>`).join('')}</div></div>
       <div class="mrow"><span>Приоритет заряда</span><div class="seg two">${opts.map(([k, t]) => `<button class="btn adm${chg?.value === k ? ' on' : ''}" data-chg="${k}">${esc(t)}</button>`).join('')}</div></div>`;
     el.querySelectorAll('[data-out]').forEach((b) => (b.onclick = () => change(`Приоритет выхода: «${b.textContent}»`, 'output_priority', b.dataset.out, S?.output_priority === b.dataset.out)));

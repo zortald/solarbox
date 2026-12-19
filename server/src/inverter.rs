@@ -201,7 +201,9 @@ async fn read(st: &AppState, brief: bool) -> Raw {
 /// priority is QPIRI field 16 (0 utility, 1 solar, 2 SBU), as the board's
 /// switches show it; PV power balance isn't read this way.
 fn from_stick(s: &eybond::Snapshot) -> Raw {
-    let live = s.since.is_some();
+    // The stick drops and comes back (up to ~30 s): what it last said holds
+    // for two minutes, so the page doesn't flicker to «no link» meanwhile.
+    let live = s.since.is_some() || s.last.is_some_and(|t| crate::now() - t < 120);
     let pick = |v: &Option<String>| if live { v.clone() } else { None };
     let qpiri = pick(&s.qpiri);
     let pop = qpiri.as_deref().map(fields).and_then(|q| q.get(16).and_then(|x| x.parse::<usize>().ok()));
