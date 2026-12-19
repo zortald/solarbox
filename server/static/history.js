@@ -31,6 +31,8 @@
     cell_avg: { label: 'Ячейка средн.', unit: 'В', color: '#3fb950' },
     cell_delta: { label: 'Разброс ячеек', unit: 'В', color: '#db61a2' },
     bal_a: { label: 'Ток балансировки', unit: 'А', color: '#a371f7' },
+    fcc_ah: { label: 'Ёмкость полного заряда', unit: 'Ач', color: '#3fb950' },
+    cycles: { label: 'Циклы', unit: '', color: '#8b98a8' },
   };
   // link log of the inverter's Wi-Fi stick (device "eybond", per minute)
   Object.assign(META, {
@@ -41,10 +43,8 @@
     link_connects: { label: 'Переподключений стика за минуту', unit: '', color: '#8b98a8' },
     link_gap_s: { label: 'Самая длинная пауза', unit: 'с', color: '#f0883e' },
   });
-  for (let i = 1; i <= 16; i++) {
-    META['c' + i] = { label: 'Ячейка ' + i, unit: 'В', color: '#56d4dd' };
-    META['r' + i] = { label: 'Сопр. ячейки ' + i, unit: 'Ом', color: '#a371f7' };
-  }
+  for (let i = 1; i <= 16; i++) META['c' + i] = { label: 'Ячейка ' + i, unit: 'В', color: '#56d4dd' };
+  for (let i = 1; i <= 16; i++) META['r' + i] = { label: 'Сопр. ячейки ' + i, unit: 'Ом', color: '#a371f7' };
   const HIDDEN = new Set(['chg', 'dsg', 'bal', 'cell_min_i', 'cell_max_i', 'uptime']);
   const DEV = { inverter: 'Инвертор', eybond: 'Связь со стиком инвертора' };
   // packs of the bank: «АКБ / BMS» alone, «АКБ 1», «АКБ 2»… when there are several
@@ -67,7 +67,12 @@
   function picker() {
     const by = {};
     for (const it of state.catalog) if (!HIDDEN.has(it.metric)) (by[it.device] ||= []).push(it.metric);
-    $('#h-metrics').innerHTML = Object.keys(by).sort().map((dev) => `<details${dev === 'inverter' ? ' open' : ''}><summary>${devName(dev)}</summary>` +
+    // inverter first, then the packs in order, the stick's link log last;
+    // metrics in the order of META (main ones, then cells, then resistances)
+    const rank = (d) => (d === 'inverter' ? 0 : /^bms\d*$/.test(d) ? 1 + (d === 'bms' ? 1 : +d.slice(3)) / 100 : d === 'eybond' ? 3 : 2);
+    const order = Object.keys(META), pos = (m) => { const i = order.indexOf(m); return i < 0 ? 999 : i; };
+    for (const d in by) by[d].sort((a, b) => pos(a) - pos(b));
+    $('#h-metrics').innerHTML = Object.keys(by).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map((dev) => `<details${dev === 'inverter' ? ' open' : ''}><summary>${devName(dev)}</summary>` +
       by[dev].map((m) => { const k = dev + '/' + m; return `<label><input type="checkbox" data-k="${k}"${state.selected.has(k) ? ' checked' : ''}>${meta(m).label}</label>`; }).join('') +
       '</details>').join('');
     document.querySelectorAll('#h-metrics input').forEach((i) => (i.onchange = () => { i.checked ? state.selected.add(i.dataset.k) : state.selected.delete(i.dataset.k); charts(); }));
