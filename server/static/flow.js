@@ -15,7 +15,7 @@
     ['load', 'M285 205 H418'],
     ['batt', 'M250 336 V245'],
   ];
-  let built = false, loadColor = null;
+  let built = false, loadColor = null, builtPacks = 0;
 
   // The battery bank: every pack (device bms, bms2, …) that reports. A pack
   // that went quiet drops out instead of holding its last current.
@@ -53,7 +53,42 @@
       <path d="M0 22 L24 2 L48 22 M6 18 V48 H42 V18 M18 48 V32 H30 V48"/></g>`,
   };
 
-  function build() {
+  const levels = (x, y, id) => `<rect x="${x}" y="${y}" width="44" height="74" rx="6" class="fbat" style="stroke:${C.batt}"/>
+       <rect x="${x + 13}" y="${y - 7}" width="18" height="7" rx="2" class="fbatcap" style="fill:${C.batt}"/>
+       ${[0, 1, 2, 3, 4].map((i) => `<rect id="${id}-${i}" x="${x + 6}" y="${y + 59 - i * 13}" width="32" height="10" rx="2" class="blev"/>`).join('')}`;
+  const packX = (n) => (n === 2 ? [190, 310] : Array.from({ length: n }, (_, i) => 130 + (240 / (n - 1)) * i));
+  function battIcons(n) {
+    const bank = T('fb-kwh', 284, 352, 'fs', 'start') + T('fb-soc', 284, 380, 'fsoc', 'start') +
+      T('fb-eta1', 284, 398, 'flab', 'start') + T('fb-eta2', 284, 416, 'fs', 'start');
+    if (n <= 1) {
+      return `<g id="batt-icon">${levels(228, 346, 'bl')}</g>` +
+        T('fb-temp', 222, 338, 'fs', 'end') +
+        T('fl-chg', 194, 352, 'flab', 'end', 'Заряд сегодня') + T('fe-chg', 194, 373, 'fe', 'end') +
+        T('fl-dis', 194, 395, 'flab', 'end', 'Разряд сегодня') + T('fe-dis', 194, 416, 'fe', 'end') + bank;
+    }
+    const xs = packX(n);
+    // split: trunk down from the bank box, a bus, a drop to each pack
+    let g = `<path d="M250 310 V326 M${xs[0]} 326 H${xs[n - 1]}" class="fline" style="stroke:${C.batt}"/>`;
+    xs.forEach((cx, i) => {
+      g += `<path d="M${cx} 326 V339" class="fline" style="stroke:${C.batt}"/>` + levels(cx - 22, 346, 'pl' + i) +
+        T('pk-soc' + i, cx, 446, 'fsoc', 'middle') + T('pk-w' + i, cx, 464, 'fs', 'middle');
+    });
+    // bank totals right of the last pack, today's energy left of the first
+    const rx = xs[n - 1] + 32, lx = xs[0] - 32;
+    return g + T('fb-temp', 236, 322, 'fs', 'end') +
+      T('fl-chg', lx, 352, 'flab', 'end', 'Заряд сегодня') + T('fe-chg', lx, 373, 'fe', 'end') +
+      T('fl-dis', lx, 395, 'flab', 'end', 'Разряд сегодня') + T('fe-dis', lx, 416, 'fe', 'end') +
+      T('fb-kwh', rx, 352, 'fs', 'start') + T('fb-soc', rx, 376, 'fsoc', 'start') +
+      T('fl-bank', rx, 390, 'flab', 'start', 'весь банк') +
+      T('fb-eta1', rx, 406, 'flab', 'start') + T('fb-eta2', rx, 422, 'fs', 'start');
+  }
+  const socCol = (soc) => (soc === undefined ? '#3a4552' : soc < 20 ? 'var(--bad)' : soc < 40 ? 'var(--warn)' : 'var(--ok)');
+  function fill(id, soc) {
+    const lvl = soc === undefined ? 0 : Math.ceil(soc / 20), col = socCol(soc);
+    for (let i = 0; i < 5; i++) { const e = document.getElementById(id + '-' + i); if (e) e.style.fill = i < lvl ? col : '#2a3542'; }
+  }
+
+  function build(n = 1) {
     $('#flow-svg').innerHTML =
       // Split colours for the house when several sources feed it (hard stops).
       `<defs><linearGradient id="gl-obj" x1="0" y1="0" x2="1" y2="0"></linearGradient>
@@ -76,16 +111,10 @@
       // load
       box('load', 308, 189, C.load) + ICON.load(426, 178) +
       T('fl-load', 350, 242, 'flab', 'middle', 'Потребление сегодня') + T('fe-load', 350, 264, 'fe') +
-      // battery
-      box('batt', 208, 278, C.batt) +
-      `<g id="batt-icon"><rect x="228" y="346" width="44" height="74" rx="6" class="fbat" style="stroke:${C.batt}"/>
-       <rect x="241" y="339" width="18" height="7" rx="2" class="fbatcap" style="fill:${C.batt}"/>
-       ${[0, 1, 2, 3, 4].map((i) => `<rect id="bl-${i}" x="234" y="${405 - i * 13}" width="32" height="10" rx="2" class="blev"/>`).join('')}</g>` +
-      T('fb-temp', 222, 338, 'fs', 'end') +
-      T('fl-chg', 194, 352, 'flab', 'end', 'Заряд сегодня') + T('fe-chg', 194, 373, 'fe', 'end') +
-      T('fl-dis', 194, 395, 'flab', 'end', 'Разряд сегодня') + T('fe-dis', 194, 416, 'fe', 'end') +
-      T('fb-kwh', 284, 352, 'fs', 'start') + T('fb-soc', 284, 380, 'fsoc', 'start') +
-      T('fb-eta1', 284, 398, 'flab', 'start') + T('fb-eta2', 284, 416, 'fs', 'start');
+      // battery: one icon, or one per pack of the bank under a split line
+      box('batt', 208, 278, C.batt) + battIcons(n);
+    document.getElementById('flow-svg').setAttribute('viewBox', n > 1 ? '0 50 500 420' : '0 50 500 380');
+    builtPacks = n;
     built = true;
     loadColor = null;
   }
@@ -156,7 +185,8 @@
   }
 
   function render() {
-    if (!built) build();
+    const np = packs().length;
+    if (!built || np !== builtPacks) build(np);
     const p = power(), E = today;
     // PV
     set('fv-pv', W(p.pv));
@@ -198,9 +228,13 @@
       else e = eta((full - cap) / a, '100%');               // the rest up to full (CV taper makes the end slower)
     }
     set('fb-eta1', e[0]); set('fb-eta2', e[1] || (Math.abs(a ?? 0) <= 0.3 ? 'покой' : ''));
-    const lvl = soc === undefined ? 0 : Math.ceil(soc / 20);
-    const col = soc === undefined ? '#3a4552' : soc < 20 ? 'var(--bad)' : soc < 40 ? 'var(--warn)' : 'var(--ok)';
-    for (let i = 0; i < 5; i++) document.getElementById('bl-' + i).style.fill = i < lvl ? col : '#2a3542';
+    if (B.ps.length <= 1) fill('bl', soc);
+    else B.ps.forEach((d, i) => {
+      fill('pl' + i, v(d, 'soc'));
+      set('pk-soc' + i, v(d, 'soc') !== undefined ? num(v(d, 'soc'), 0) + '%' : '—');
+      const w = v(d, 'bms_w'), t = v(d, 't1');
+      set('pk-w' + i, (fresh(d) ? (w !== undefined ? W(Math.abs(w)) + (w > 5 ? ' ↓' : w < -5 ? ' ↑' : '') : '') : 'нет связи') + (t !== undefined && fresh(d) ? ' · ' + num(t, 0) + '°' : ''));
+    });
 
     dash('pv', p.pv, false);
     dash('grid', p.grid, false);
