@@ -1,7 +1,7 @@
 // History: pick metrics + a range, one chart per metric (each auto-scaled).
 
 (() => {
-  const { $, api, page } = SB;
+  const { $, api, page, esc } = SB;
   const META = {
     // inverter
     ac_out_w: { label: 'Нагрузка', unit: 'Вт', color: '#4ea3ff' },
@@ -29,7 +29,7 @@
     cell_min: { label: 'Ячейка мин', unit: 'В', color: '#8b98a8' },
     cell_max: { label: 'Ячейка макс', unit: 'В', color: '#58a6ff' },
     cell_avg: { label: 'Ячейка средн.', unit: 'В', color: '#3fb950' },
-    cell_delta: { label: 'Разброс ячеек', unit: 'В', color: '#db61a2' },
+    cell_delta: { label: 'Разброс ячеек', unit: 'мВ', scale: 1000, color: '#db61a2' },
     bal_a: { label: 'Ток балансировки', unit: 'А', color: '#a371f7' },
     fcc_ah: { label: 'Ёмкость полного заряда', unit: 'Ач', color: '#3fb950' },
     cycles: { label: 'Циклы', unit: '', color: '#8b98a8' },
@@ -53,7 +53,10 @@
   // config.json → ui.metrics overrides/extends these labels live.
   const meta = (m) => Object.assign({ label: m, unit: '', color: '#4ea3ff' }, META[m], SB.cfg.ui.metrics?.[m]);
   SB.metricLabel = (m) => meta(m).label;
-  const state = { period: localStorage.getItem('sbHistPeriod') || 'today', selected: new Set(['inverter/pv_w', 'inverter/ac_out_w', 'bms/soc', 'bms/bms_w']), catalog: [] };
+  const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
+  const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+  const state = { period: localStorage.getItem('sbHistPeriod') || 'today', view: load('sbHistView', 'main'),
+    selected: new Set(load('sbHistSel', ['inverter/pv_w', 'inverter/ac_out_w'])), catalog: [] };
   let timer = null;
 
   function ranges() {
@@ -64,39 +67,119 @@
     }));
   }
 
+  // ---- ready-made sets: a set is a list of charts, a chart a list of lines ----
+  const PACK = ['#3fb950', '#a371f7', '#f0883e', '#56d4dd'];
+  const CELL = ['#4ea3ff', '#3fb950', '#e3b341', '#db61a2', '#f0883e', '#a371f7', '#56d4dd', '#f85149'];
+  const packs = () => [...new Set(state.catalog.map((c) => c.device).filter((d) => /^bms\d*$/.test(d)))]
+    .sort((a, b) => (a === 'bms' ? 1 : +a.slice(3)) - (b === 'bms' ? 1 : +b.slice(3)));
+  const has = (d, m) => state.catalog.some((c) => c.device === d && c.metric === m);
+  const pname = (d) => (packs().length > 1 ? `АКБ ${d === 'bms' ? 1 : d.slice(3)}` : 'АКБ');
+  const line = (d, m, label, color) => ({ d, m, label, color: color || meta(m).color });
+  /** One chart of a metric with a line per pack. */
+  const perPack = (m, title) => ({ title: title || meta(m).label, unit: meta(m).unit, lines: packs().filter((d) => has(d, m)).map((d, i) => line(d, m, pname(d), PACK[i % 4])) });
+  function sets() {
+    const ps = packs();
+    const out = [
+      ['main', 'Главное', [
+        { title: 'Солнце и дом', unit: 'Вт', lines: [line('inverter', 'pv_w', 'Солнце', '#f5b041'), line('inverter', 'ac_out_w', 'Дом', '#ff9eb5')] },
+        perPack('bms_w', 'Мощность АКБ (+ заряд, − разряд)'),
+        perPack('soc', 'Заряд АКБ'),
+      ]],
+      ['batt', 'Аккумуляторы', [perPack('soc', 'Заряд'), perPack('bms_a', 'Ток'), perPack('bms_v', 'Напряжение'), perPack('cell_delta', 'Разброс ячеек'), perPack('t1', 'Температура'), perPack('cap_ah', 'Остаток')]],
+    ];
+    for (const d of ps) {
+      const cells = []; for (let i = 1; i <= 16; i++) if (has(d, 'c' + i)) cells.push(i);
+      if (cells.length) out.push(['cells-' + d, 'Ячейки ' + pname(d), [
+        { title: 'Ячейки', unit: 'В', lines: cells.map((i, k) => line(d, 'c' + i, String(i), CELL[k % 8])) },
+        { title: 'Разброс ячеек', unit: 'мВ', lines: [line(d, 'cell_delta', 'разброс')] },
+        { title: 'Ток балансировки', unit: 'А', lines: [line(d, 'bal_a', 'баланс')] },
+      ]]);
+    }
+    out.push(['inv', 'Инвертор', [
+      { title: 'Солнце', unit: 'Вт', lines: [line('inverter', 'pv_w', 'Солнце', '#f5b041')] },
+      { title: 'Напряжение PV', unit: 'В', lines: [line('inverter', 'pv_v', 'PV')] },
+      { title: 'Сеть и выход', unit: 'В', lines: [line('inverter', 'grid_v', 'Сеть', '#4ea3ff'), line('inverter', 'out_v', 'Выход', '#ff9eb5')] },
+      { title: 'Загрузка инвертора', unit: '%', lines: [line('inverter', 'load_pct', 'Загрузка')] },
+      { title: 'АКБ по инвертору', unit: 'В', lines: [line('inverter', 'batt_v', 'Напряжение')] },
+      { title: 'Температура инвертора', unit: '°C', lines: [line('inverter', 'temp', 'Темп.')] },
+    ]]);
+    if (state.catalog.some((c) => c.device === 'eybond')) out.push(['link', 'Связь со стиком', [
+      { title: 'Ответы инвертора за минуту', unit: '', lines: [line('eybond', 'link_ok', 'ответил'), line('eybond', 'link_silent', 'молчал'), line('eybond', 'link_nak', 'NAK'), line('eybond', 'link_bad', 'битые')] },
+      { title: 'Переподключения стика за минуту', unit: '', lines: [line('eybond', 'link_connects', 'переподкл.')] },
+      { title: 'Самая длинная пауза', unit: 'с', lines: [line('eybond', 'link_gap_s', 'пауза')] },
+    ]]);
+    out.push(['own', 'Свой набор', null]);
+    return out;
+  }
+
+  function views() {
+    const all = sets();
+    if (!all.some((x) => x[0] === state.view)) state.view = 'main';
+    $('#h-views').innerHTML = all.map(([k, l]) => `<button class="btn${k === state.view ? ' on' : ''}" data-v="${k}">${esc(l)}</button>`).join('');
+    document.querySelectorAll('#h-views button').forEach((b) => (b.onclick = () => {
+      state.view = b.dataset.v; save('sbHistView', state.view); views(); charts();
+    }));
+    $('#h-metrics').hidden = state.view !== 'own';
+  }
+
+  // «Свой набор»: groups closed, inverter first, packs in order, the link log last
   function picker() {
     const by = {};
     for (const it of state.catalog) if (!HIDDEN.has(it.metric)) (by[it.device] ||= []).push(it.metric);
-    // inverter first, then the packs in order, the stick's link log last;
-    // metrics in the order of META (main ones, then cells, then resistances)
     const rank = (d) => (d === 'inverter' ? 0 : /^bms\d*$/.test(d) ? 1 + (d === 'bms' ? 1 : +d.slice(3)) / 100 : d === 'eybond' ? 3 : 2);
     const order = Object.keys(META), pos = (m) => { const i = order.indexOf(m); return i < 0 ? 999 : i; };
     for (const d in by) by[d].sort((a, b) => pos(a) - pos(b));
-    $('#h-metrics').innerHTML = Object.keys(by).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map((dev) => `<details${dev === 'inverter' ? ' open' : ''}><summary>${devName(dev)}</summary>` +
-      by[dev].map((m) => { const k = dev + '/' + m; return `<label><input type="checkbox" data-k="${k}"${state.selected.has(k) ? ' checked' : ''}>${meta(m).label}</label>`; }).join('') +
-      '</details>').join('');
-    document.querySelectorAll('#h-metrics input').forEach((i) => (i.onchange = () => { i.checked ? state.selected.add(i.dataset.k) : state.selected.delete(i.dataset.k); charts(); }));
+    $('#h-metrics').innerHTML = '<p class="muted small">Отметь нужное — одинаковые показатели разных АКБ рисуются на одном графике. Выбор запоминается.</p>' +
+      Object.keys(by).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map((dev) => {
+        const n = by[dev].filter((m) => state.selected.has(dev + '/' + m)).length;
+        return `<details><summary>${devName(dev)}${n ? ` · выбрано ${n}` : ''}</summary>` +
+          by[dev].map((m) => { const k = dev + '/' + m; return `<label><input type="checkbox" data-k="${k}"${state.selected.has(k) ? ' checked' : ''}>${meta(m).label}</label>`; }).join('') +
+          '</details>';
+      }).join('');
+    document.querySelectorAll('#h-metrics input').forEach((i) => (i.onchange = () => {
+      i.checked ? state.selected.add(i.dataset.k) : state.selected.delete(i.dataset.k);
+      save('sbHistSel', [...state.selected]); charts();
+    }));
+  }
+
+  /** Own selection → charts: the same metric of several packs shares a chart. */
+  function own() {
+    const by = new Map(), ps = packs();
+    for (const k of state.selected) {
+      const [d, m] = k.split('/');
+      const g = /^bms\d*$/.test(d) ? 'pack/' + m : k;
+      if (!by.has(g)) by.set(g, { title: meta(m).label, unit: meta(m).unit, lines: [] });
+      const i = ps.indexOf(d);
+      by.get(g).lines.push(line(d, m, i >= 0 ? pname(d) : meta(m).label, i >= 0 ? PACK[i % 4] : undefined));
+    }
+    return [...by.values()];
   }
 
   async function charts() {
-    const host = $('#h-charts'), keys = [...state.selected];
-    if (!keys.length) { host.innerHTML = '<div class="empty">Выбери показатели.</div>'; return; }
+    const host = $('#h-charts');
+    const list = (state.view === 'own' ? own() : sets().find((x) => x[0] === state.view)[2]).filter((c) => c.lines.length);
+    if (!list.length) { host.innerHTML = `<div class="empty">${state.view === 'own' ? 'Отметь показатели выше.' : 'Нет данных для этого набора.'}</div>`; return; }
     const [from, to] = PERIODS[state.period][1]();
-    host.innerHTML = keys.map((k) => { const [dev, mt] = k.split('/'), m = meta(mt), pre = /^bms\d*$/.test(dev) && many() ? devName(dev).replace(' / BMS', '') + ': ' : ''; return `<div class="chart" data-k="${k}"><div class="ch"><b>${pre}${m.label}</b><span data-cur></span></div><canvas></canvas></div>`; }).join('');
-    for (const k of keys) {
-      const [dev, m] = k.split('/'), mt = meta(m), el = host.querySelector(`[data-k="${CSS.escape(k)}"]`);
-      try {
-        const d = await api(`/api/series?device=${dev}&metric=${m}&from=${from}&to=${to}`);
-        Plot(el.querySelector('canvas'), { series: [{ ts: d.ts, v: d.v, color: mt.color }], unit: mt.unit, from, to });
-        if (d.v.length) el.querySelector('[data-cur]').textContent = SB.num(d.v[d.v.length - 1]) + ' ' + mt.unit;
-      } catch (e) { el.querySelector('[data-cur]').textContent = 'ошибка'; }
-    }
+    host.innerHTML = list.map((c, i) => `<div class="chart" data-i="${i}"><div class="ch"><b>${esc(c.title)}</b><span data-cur></span></div>` +
+      (c.lines.length > 1 ? `<div class="legend">${c.lines.map((l) => `<span><i style="background:${l.color}"></i>${esc(l.label)}</span>`).join('')}</div>` : '') +
+      '<canvas></canvas></div>').join('');
+    await Promise.all(list.map(async (c, i) => {
+      const el = host.querySelector(`[data-i="${i}"]`);
+      const got = await Promise.all(c.lines.map(async (l) => {
+        const d = await api(`/api/series?device=${l.d}&metric=${l.m}&from=${from}&to=${to}`).catch(() => ({ ts: [], v: [] }));
+        const k = meta(l.m).scale || 1;   // e.g. cell spread V → mV
+        return k === 1 ? d : { ts: d.ts, v: d.v.map((x) => (x == null ? x : x * k)) };
+      }));
+      Plot(el.querySelector('canvas'), { series: got.map((d, j) => ({ ts: d.ts, v: d.v, color: c.lines[j].color, label: c.lines.length > 1 ? c.lines[j].label : '' })), unit: c.unit, from, to });
+      const last = got.map((d) => d.v[d.v.length - 1]);
+      el.querySelector('[data-cur]').textContent = c.lines.length <= 3 ? last.map((x) => (x === undefined ? '—' : SB.num(x))).join(' / ') + (c.unit ? ' ' + c.unit : '') : '';
+    }));
   }
 
   page('history', {
     async show() {
       try { state.catalog = (await api('/api/catalog')).items; } catch (e) { state.catalog = []; }
-      ranges(); picker(); charts();
+      ranges(); views(); picker(); charts();
       timer = setInterval(charts, 60000);
     },
     hide() { clearInterval(timer); },
