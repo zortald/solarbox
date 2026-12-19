@@ -44,7 +44,9 @@ const UDP_PORT: u16 = 58899;
 /// How often the redirect is repeated (the stick forgets it after a while).
 const REDIRECT_EVERY: Duration = Duration::from_secs(20);
 /// One request → its answer, including the inverter's own serial round trip.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+/// QPIGS answers in ≈0.86 s, QMOD/QPIWS faster.
+const QUICK_TIMEOUT: Duration = Duration::from_millis(2500);
 const KEEPALIVE_EVERY: i64 = 30;
 const RATED_EVERY: i64 = 300;
 const WARN_EVERY: i64 = 30;
@@ -81,6 +83,8 @@ pub struct Snapshot {
     pub redirect: Option<String>,
     /// The stick's own serial (from its keepalive answer).
     pub stick_serial: Option<String>,
+    /// When QPIRI/QFLAG were last read.
+    pub rated_at: Option<i64>,
     /// Connections since Solarbox started, and why the last one ended.
     pub connects: u32,
     pub dropped: Option<(i64, String)>,
@@ -270,14 +274,18 @@ impl Conn {
         }
     }
 
-    /// Send a payload, wait for the frame that carries our id back.
-    async fn request(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+    /// Send a payload, wait (up to `wait`) for the frame that carries our id back.
+    async fn request_within(&mut self, payload: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
         self.id = self.id.wrapping_add(1);
         let id = self.id;
         self.sock.write_all(&frame(id, payload)).await.map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        let deadline = Instant::now() + wait;
         loop {
-            let (rid, p) = self.frame(deadline).await?;
+            let r = self.frame(deadline).await;
+            let (rid, p) = match r {
+                Ok(f) => f,
+                Err(e) => return Err(e),
+            };
             if rid == id && p.get(..2) == payload.get(..2) {
                 return Ok(p);
             }
@@ -285,10 +293,15 @@ impl Conn {
         }
     }
 
+
+
     /// A PI30 command → the inverter's answer text (without "(" and CRC).
     async fn pi30(&mut self, cmd: &str) -> Result<String, String> {
         let t = Instant::now();
-        let r = self.request(&pi30_payload(cmd)).await;
+        // the frequent short answers come in < 1 s; a miss should cost little
+        // the frequent short answers come in < 1 s; a miss should cost little
+        let wait = if matches!(cmd, "QPIGS" | "QMOD" | "QPIWS") { QUICK_TIMEOUT } else { ANSWER_TIMEOUT };
+        let r = self.request_within(&pi30_payload(cmd), wait).await;
         if trace() {
             eprintln!("[eybond] {cmd}: {} ms", t.elapsed().as_millis());
         }
@@ -326,24 +339,40 @@ async fn session(st: AppState, sock: TcpStream, peer: SocketAddr, gen: u32) {
 }
 
 async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32) -> String {
-    if let Ok(p) = c.request(&timesync(now())).await {
-        if let Some(s) = stick_serial(&p) {
-            st.eybond.update(|x| x.stick_serial = Some(s));
+    // A reconnect must cost as little as possible (this stick needs many):
+    // what is already known is not asked again, the readings come first.
+    let known = st.eybond.snapshot();
+    if known.stick_serial.is_none() {
+        if let Ok(p) = c.request_within(&timesync(now()), QUICK_TIMEOUT).await {
+            if let Some(s) = stick_serial(&p) {
+                st.eybond.update(|x| x.stick_serial = Some(s));
+            }
         }
     }
     for cmd in ["QMN", "QID"] {
+        let have = if cmd == "QMN" { known.model.is_some() } else { known.serial.is_some() };
+        if have {
+            continue;
+        }
         if let Ok(t) = c.pi30(cmd).await {
             st.eybond.update(|s| if cmd == "QMN" { s.model = Some(t) } else { s.serial = Some(t) });
         }
     }
-    if let Err(e) = rated(st, c).await {
-        return e;
-    }
+    // The stick leaves some answers out (it serves its own cloud polling too):
+    // settings that don't come now are asked again soon, the session stays.
     let mut keepalive = now();
-    let mut last_rated = now();
+    let rated_retry = |e: String| -> i64 {
+        eprintln!("[eybond] settings not read yet: {e}");
+        now() - RATED_EVERY + 30
+    };
+    let first = match known.rated_at {
+        Some(t) if now() - t < RATED_EVERY && known.qpiri.is_some() => t,
+        _ => match rated(st, c).await { Ok(()) => now(), Err(e) => rated_retry(e) },
+    };
+    let mut last_rated = first;
     let mut last_warn = 0;
     let mut last_mode = 0;
-    let mut misses = 0u32;
+    let mut silent = 0u32;
     loop {
         let started = Instant::now();
         if st.eybond.generation.load(Ordering::SeqCst) != gen {
@@ -359,28 +388,28 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
             last_mode = now();
         }
         // A shared line: the stick polls the inverter for its cloud too, so a
-        // NAK, a bad checksum or a missed answer happens. One is skipped; three
-        // in a row end the session (the stick comes back with the next redirect).
+        // NAK, a bad checksum or a missed answer happens: that poll is skipped.
+        // Three in a row end the session; the stick reconnects with the next
+        // redirect (it ignores an earlier one: it hasn't noticed the close yet).
         match poll_once(st, c, mode, warn).await {
-            Ok(()) => misses = 0,
+            Ok(()) => silent = 0,
             Err(e) if e == "стик закрыл соединение" => return e,
             Err(e) => {
-                misses += 1;
-                if misses >= 3 {
+                silent += 1;
+                if silent >= 3 {
                     return format!("{e} (3 раза подряд)");
                 }
                 eprintln!("[eybond] skipped a poll: {e}");
             }
         }
         if now() - last_rated >= RATED_EVERY {
-            if let Err(e) = rated(st, c).await {
-                return e;
-            }
-            last_rated = now();
+            last_rated = match rated(st, c).await { Ok(()) => now(), Err(e) => rated_retry(e) };
         }
         if now() - keepalive >= KEEPALIVE_EVERY {
-            if let Err(e) = c.request(&timesync(now())).await {
-                return e;
+            match c.request_within(&timesync(now()), QUICK_TIMEOUT).await {
+                Err(e) if e == "стик закрыл соединение" => return e,
+                Err(e) => eprintln!("[eybond] keepalive unanswered: {e}"),
+                Ok(_) => {}
             }
             keepalive = now();
         }
@@ -401,10 +430,7 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
                     }
                     if acked {
                         // the page waits for the new value to show up
-                        if let Err(e) = rated(st, c).await {
-                            return e;
-                        }
-                        last_rated = now();
+                        last_rated = match rated(st, c).await { Ok(()) => now(), Err(e) => rated_retry(e) };
                     }
                 }
                 _ = tokio::time::sleep_until(until) => break,
@@ -451,6 +477,7 @@ async fn rated(st: &AppState, c: &mut Conn) -> Result<(), String> {
     st.eybond.update(|s| {
         s.qpiri = Some(format!("({q}"));
         s.qflag = Some(format!("({f}"));
+        s.rated_at = Some(now());
     });
     Ok(())
 }
@@ -475,7 +502,7 @@ fn stick_serial(p: &[u8]) -> Option<String> {
 /// nobody to talk to it goes back to its cloud.
 async fn identify(st: AppState, sock: TcpStream, peer: SocketAddr) {
     let mut c = Conn { sock, buf: Vec::new(), id: 0x30 };
-    let serial = timeout(Duration::from_secs(4), c.request(&timesync(now()))).await.ok().and_then(|r| r.ok()).and_then(|p| stick_serial(&p));
+    let serial = timeout(Duration::from_secs(4), c.request_within(&timesync(now()), QUICK_TIMEOUT)).await.ok().and_then(|r| r.ok()).and_then(|p| stick_serial(&p));
     eprintln!("[eybond] another stick {} ({}) — not ours, let go", peer.ip(), serial.as_deref().unwrap_or("?"));
     st.eybond.seen.lock().unwrap().insert(peer.ip().to_canonical().to_string(), (serial, now()));
 }
