@@ -443,7 +443,9 @@ async fn run(st: &AppState, c: &mut Conn, rx: &mut mpsc::Receiver<Cmd>, gen: u32
 async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Result<(), String> {
     let g = c.pi30("QPIGS").await?;
     let ts = now();
-    match qpigs_metrics(&g) {
+    // the battery's rated voltage (QPIRI field 7) bounds what is believable
+    let nominal = st.eybond.snapshot().qpiri.as_deref().and_then(|q| q.trim_start_matches('(').split_whitespace().nth(7)?.parse::<f64>().ok());
+    match qpigs_metrics(&g).filter(|m| plausible(m, nominal)) {
         Some(m) => {
             st.eybond.update(|s| {
                 s.last = Some(ts);
@@ -457,10 +459,13 @@ async fn poll_once(st: &AppState, c: &mut Conn, mode: bool, warn: bool) -> Resul
                 eprintln!("[eybond] store: {e}");
             }
         }
-        None => return Err(format!("инвертор ответил на QPIGS «{g}»")),
+        None => return Err(format!("QPIGS не прошёл проверку: «{}»", g.chars().take(40).collect::<String>())),
     }
     if mode {
         let m = c.pi30("QMOD").await?;
+        if m == "NAK" {
+            return Err("инвертор ответил на QMOD «NAK»".into());
+        }
         st.eybond.update(|s| s.mode = Some(m));
     }
     if warn {
@@ -753,6 +758,24 @@ fn pi30_text(p: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&body[1..]).trim().to_string())
 }
 
+/// A garbled frame can pass the checksum by chance (dess-monitor-local #22):
+/// values a 24/48 V off-grid inverter can't have are thrown away.
+fn plausible(m: &HashMap<String, f64>, nominal_batt: Option<f64>) -> bool {
+    let within = |k: &str, lo: f64, hi: f64| m.get(k).is_none_or(|v| (lo..=hi).contains(v));
+    let (blo, bhi) = nominal_batt.filter(|n| *n > 0.0).map_or((5.0, 70.0), |n| (n * 0.6, n * 1.4));
+    within("batt_v", blo, bhi)
+        && within("grid_v", 0.0, 300.0)
+        && within("out_v", 0.0, 300.0)
+        && within("grid_hz", 0.0, 70.0)
+        && within("ac_out_w", 0.0, 20_000.0)
+        && within("load_pct", 0.0, 250.0)
+        && within("pv_v", 0.0, 600.0)
+        && within("pv_w", 0.0, 20_000.0)
+        && within("batt_chg_a", 0.0, 400.0)
+        && within("batt_dis_a", 0.0, 400.0)
+        && within("temp", -40.0, 120.0)
+}
+
 /// QPIGS answer → the metric names the inverter board pushes.
 fn qpigs_metrics(t: &str) -> Option<HashMap<String, f64>> {
     let f: Vec<&str> = t.split_whitespace().collect();
@@ -840,6 +863,17 @@ mod tests {
         p[n - 3] ^= 1;
         assert!(pi30_text(&p).is_err());
         assert!(qpigs_metrics("NAK").is_none());
+    }
+
+    #[test]
+    fn implausible_readings_are_dropped() {
+        let text = "239.5 49.9 239.5 49.9 0382 0189 006 409 26.40 000 100 0029 00.0 116.7 00.00 00000 00010110 00 00 00000 111";
+        let m = qpigs_metrics(text).unwrap();
+        assert!(plausible(&m, Some(24.0)));
+        assert!(!plausible(&qpigs_metrics(&text.replace("26.40", "74.10")).unwrap(), Some(24.0)));
+        let mut big = m.clone();
+        big.insert("ac_out_w".into(), 99_999.0);
+        assert!(!plausible(&big, None));
     }
 
     #[test]
